@@ -7,10 +7,7 @@ from .subscriber import MQTTSubscriber
 from .topics import MQTT_SUBSCRIPTION_TOPICS
 from django.utils import timezone
 from django.db import transaction
-
 from .topics import (
-    MQTT_VALVE_ACK_TOPIC,
-    MQTT_VALVE_STATUS_TOPIC,
     MQTT_SUBSCRIPTION_TOPICS,
     DEVICE_STATUS,
 )
@@ -20,7 +17,12 @@ from treatment_process.models import (
     StageBatchEventLog,
     StageBatchEquipmentExecution,
     StageEquipmentConfig,
+    StageEquipmentConfig
 )
+from mqtt.redis_bus import redis_bus
+from treatment_process.models import TreatmentStage
+import redis
+from datetime import datetime
 
 # Import Alert models (adjust the path according to your project structure)
 from alerts.models import AlertType, Alert
@@ -173,6 +175,110 @@ class MQTTService:
     # ------------------------------------------------------------------
     # STATUS Handler
     # ------------------------------------------------------------------
+    def handle_heartbeat_message(self, payload, controller_id):
+        """
+        Process controller heartbeat and refresh its Redis TTL.
+        Heartbeats are not stored individually in the database.
+        """
+        try:
+            data = (
+                json.loads(payload)
+                if isinstance(payload, str)
+                else payload
+            )
+
+            if not isinstance(data, dict):
+                logger.warning(
+                    "Invalid heartbeat payload | Controller: %s",
+                    controller_id,
+                )
+                return
+
+            payload_controller = str(
+                data.get("controller_id", "")
+            ).strip()
+
+            heartbeat = str(
+                data.get("Heartbeat", "")
+            ).strip().upper()
+
+            if payload_controller.casefold() != controller_id.casefold():
+                logger.warning(
+                    "Heartbeat controller mismatch | Topic: %s | Payload: %s",
+                    controller_id,
+                    payload_controller,
+                )
+                return
+
+            if heartbeat != "ALIVE":
+                logger.warning(
+                    "Invalid heartbeat state | Controller: %s | State: %s",
+                    controller_id,
+                    heartbeat,
+                )
+                return
+
+            stage = TreatmentStage.objects.filter(
+                controller_id__iexact=controller_id,
+                is_active=True,
+            ).first()
+
+            if not stage:
+                logger.warning(
+                    "No active treatment stage found | Controller: %s",
+                    controller_id,
+                )
+                return
+
+            redis_key = (
+                f"iocl:controller:heartbeat:{controller_id.casefold()}"
+            )
+
+            # Refresh heartbeat TTL to 15 seconds.
+            redis_bus.client.set(
+                redis_key,
+                "ALIVE",
+                ex=15,
+            )
+
+            # Update database only if the controller is currently offline.
+            # Mark stage ONLINE
+            if stage.controller_status != "ONLINE":
+
+                TreatmentStage.objects.filter(
+                    pk=stage.pk,
+                    controller_status="OFFLINE",
+                ).update(
+                    controller_status="ONLINE"
+                )
+
+                # Activate eligible equipment configurations
+                updated_configs = StageEquipmentConfig.objects.filter(
+                    stage_id=stage.pk,
+                    is_active=True,
+                    status="INACTIVE",
+                ).update(
+                    status="ACTIVE"
+                )
+
+                logger.info(
+                    "CONTROLLER ONLINE | Stage: %s | Activated Configurations: %s",
+                    stage.name,
+                    updated_configs,
+                )
+
+        except redis.RedisError:
+            logger.exception(
+                "Redis error while processing heartbeat | Controller: %s",
+                controller_id,
+            )
+
+        except Exception:
+            logger.exception(
+                "Error processing heartbeat | Controller: %s",
+                controller_id,
+            )
+    
     def handle_status_message(self, topic, payload, controller_id):
         """
         Process STATUS messages from controller.
@@ -334,6 +440,10 @@ class MQTTService:
                     )
                 else:
                     received_time = timezone.localtime(event_log.received_at).time()
+                    received_time = datetime.strptime(
+                        str(data.get("time")),
+                        "%H:%M:%S"
+                    ).time()
 
                     if transition["action"] == "START":
                         # Only set start_time if it was previously OFF
@@ -440,6 +550,8 @@ class MQTTService:
 
             # Update overall batch status
             if event == "CYCLE_COMPLETED":
+                print("++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++")
+
                 if batch.status in ["SENT", "PENDING", "RUNNING"]:
                     batch.status = "COMPLETED"
                     batch.completed_at = event_log.received_at
@@ -970,6 +1082,10 @@ class MQTTService:
             logger.info("CONTROLLER POWER RECEIVED | %s", controller_id)
 
         elif message_type == "heartbeat":
+            self.handle_heartbeat_message(
+                payload=payload,
+                controller_id=controller_id,
+            )
             logger.info("CONTROLLER HEARTBEAT RECEIVED | %s", controller_id)
 
         else:

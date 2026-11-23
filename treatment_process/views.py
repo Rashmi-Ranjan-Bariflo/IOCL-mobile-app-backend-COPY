@@ -2481,7 +2481,7 @@ class StageBatchStartView(APIView):
                         payload=mqtt_payload,
                         qos=1,
                     )
-                    
+
 
                     if subscriber_count == 0:
                         stage_batch.delete()
@@ -3121,10 +3121,10 @@ class StageBatchStatusView(APIView):
                     }
                 )
 
-            print("STAGE:", stage.id, stage.name)
-            print("EQUIPMENT COUNT:", stage_equipments.count())
-            print("EQUIPMENT DATA:", equipment_data)
-            print("EQUIPMENT DATA TYPE:", type(equipment_data))
+            # print("STAGE:", stage.id, stage.name)
+            # print("EQUIPMENT COUNT:", stage_equipments.count())
+            # print("EQUIPMENT DATA:", equipment_data)
+            # print("EQUIPMENT DATA TYPE:", type(equipment_data))
 
             # GET EQUIPMENT EXECUTIONS
             equipment_executions = (
@@ -3359,10 +3359,10 @@ class StageBatchStatusView(APIView):
                     }
                 )
 
-            print("STAGE ID:", stage.id)
-            print("STAGE EQUIPMENT COUNT:", stage_equipments.count())
-            print("EQUIPMENT DATA:", equipment_data)
-            print("EQUIPMENT DATA TYPE:", type(equipment_data))
+            # print("STAGE ID:", stage.id)
+            # print("STAGE EQUIPMENT COUNT:", stage_equipments.count())
+            # print("EQUIPMENT DATA:", equipment_data)
+            # print("EQUIPMENT DATA TYPE:", type(equipment_data))
 
             # FINAL RESPONSE
             return Response(

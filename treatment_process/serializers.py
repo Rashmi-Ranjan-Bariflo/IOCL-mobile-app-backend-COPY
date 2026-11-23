@@ -33,6 +33,7 @@ class TreatmentStageSerializer(serializers.ModelSerializer):
             "description",
             "sequence",
             "equipments",
+            "controller_id",
             "is_active",
             "process_count",
             "created_at",
