@@ -16,6 +16,7 @@ from rest_framework_simplejwt.tokens import RefreshToken
 from .authentication import CustomJWTAuthentication
 from .models import User
 from .serializers import UserSerializer
+from django.conf import settings
 
 
 # ==========================================================
@@ -256,10 +257,6 @@ class LogoutView(APIView):
 
             token = RefreshToken(refresh_token)
 
-            # Enable this if JWT blacklist is configured.
-            #
-            # token.blacklist()
-
         except TokenError:
 
             return Response(
@@ -282,6 +279,8 @@ class LogoutView(APIView):
 # ==========================================================
 #                  FORGOT PASSWORD & SEND OTP
 # ==========================================================
+
+
 class SendOtp(APIView):
 
     permission_classes = [AllowAny]
@@ -290,11 +289,7 @@ class SendOtp(APIView):
 
         email = request.data.get("email")
 
-        # --------------------------------------------------
-        # Validate email
-        # --------------------------------------------------
         if not email:
-
             return Response(
                 {
                     "success": False,
@@ -305,28 +300,19 @@ class SendOtp(APIView):
 
         email = str(email).strip().lower()
 
-        # --------------------------------------------------
-        # Find user
-        # --------------------------------------------------
         try:
-
             user = User.objects.get(email__iexact=email)
 
         except User.DoesNotExist:
-
             return Response(
                 {
                     "success": True,
-                    "message": ("If the email is registered, " "an OTP has been sent."),
+                    "message": "If the email is registered, an OTP has been sent.",
                 },
                 status=status.HTTP_200_OK,
             )
 
-        # --------------------------------------------------
-        # Check active
-        # --------------------------------------------------
         if not user.is_active:
-
             return Response(
                 {
                     "success": False,
@@ -335,14 +321,8 @@ class SendOtp(APIView):
                 status=status.HTTP_403_FORBIDDEN,
             )
 
-        # --------------------------------------------------
-        # Generate 6 digit OTP
-        # --------------------------------------------------
         otp = str(random.randint(100000, 999999))
 
-        # --------------------------------------------------
-        # Save OTP
-        # --------------------------------------------------
         user.reset_otp = otp
         user.reset_otp_created_at = timezone.now()
 
@@ -354,29 +334,346 @@ class SendOtp(APIView):
             ]
         )
 
-        # --------------------------------------------------
-        # Send email
-        # --------------------------------------------------
-        send_mail(
-            subject="Password Reset OTP",
-            message=(
-                f"Hello,\n\n"
-                f"Your password reset OTP is: {otp}\n\n"
-                f"This OTP is valid for 10 minutes.\n\n"
-                f"If you did not request a password reset, "
-                f"please ignore this email.\n\n"
-                f"Regards,\n"
-                f"Bariflo Labs Technical Team"
-            ),
-            from_email=None,
-            recipient_list=[user.email],
-            fail_silently=False,
+        subject = "Password Reset OTP - IOCL Water Treatment System"
+
+        plain_message = (
+            f"Hello,\n\n"
+            f"Your password reset verification code is: {otp}\n\n"
+            f"This verification code is valid for 10 minutes.\n\n"
+            f"If you did not request this, please secure your account.\n\n"
+            f"Regards,\n"
+            f"Bariflo Labs Technical Team"
         )
+
+        html_message = f"""
+        <!DOCTYPE html>
+        <html>
+        <head>
+            <meta charset="UTF-8">
+            <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+            <style>
+                @keyframes pulse {{
+                    0% {{ transform: scale(1); }}
+                    50% {{ transform: scale(1.05); }}
+                    100% {{ transform: scale(1); }}
+                }}
+
+                @keyframes fadeIn {{
+                    from {{
+                        opacity: 0;
+                        transform: translateY(-15px);
+                    }}
+                    to {{
+                        opacity: 1;
+                        transform: translateY(0);
+                    }}
+                }}
+
+                @keyframes glow {{
+                    0% {{ box-shadow: 0 0 5px #60a5fa; }}
+                    50% {{ box-shadow: 0 0 18px #60a5fa; }}
+                    100% {{ box-shadow: 0 0 5px #60a5fa; }}
+                }}
+
+                .email-container {{
+                    animation: fadeIn 0.8s ease-in-out;
+                }}
+
+                .otp-box {{
+                    animation: pulse 2s infinite;
+                }}
+
+                .otp-code {{
+                    animation: glow 2s infinite;
+                }}
+
+                @media only screen and (max-width: 600px) {{
+                    .email-container {{
+                        width: 100% !important;
+                        padding: 20px !important;
+                    }}
+
+                    .otp-code {{
+                        font-size: 29px !important;
+                        letter-spacing: 6px !important;
+                    }}
+                }}
+            </style>
+        </head>
+
+        <body style="
+            margin: 0;
+            padding: 0;
+            background-color: #eef2f7;
+            font-family: Arial, Helvetica, sans-serif;
+        ">
+
+            <table width="100%" cellpadding="0" cellspacing="0"
+                border="0" style="background-color:#eef2f7; padding:35px 10px;">
+
+                <tr>
+                    <td align="center">
+
+                        <table class="email-container"
+                            width="560"
+                            cellpadding="0"
+                            cellspacing="0"
+                            border="0"
+                            style="
+                                max-width:560px;
+                                width:100%;
+                                background:#ffffff;
+                                border-radius:14px;
+                                overflow:hidden;
+                                box-shadow:0 8px 30px rgba(0,0,0,0.10);
+                            ">
+
+                            <!-- HEADER -->
+                            <tr>
+                                <td align="center"
+                                    style="
+                                        padding:38px 25px;
+                                        background-color:#123b70;
+                                        background-image:linear-gradient(135deg,#123b70,#0878c9);
+                                        color:#ffffff;
+                                    ">
+
+                                    <div style="
+                                        font-size:12px;
+                                        letter-spacing:3px;
+                                        font-weight:bold;
+                                        color:#bfdbfe;
+                                        margin-bottom:12px;
+                                    ">
+                                        BARIFLO LABS
+                                    </div>
+
+                                    <h1 style="
+                                        margin:0;
+                                        font-size:25px;
+                                        color:#ffffff;
+                                        font-weight:700;
+                                    ">
+                                        IOCL Water Treatment System
+                                    </h1>
+
+                                    <p style="
+                                        margin:12px 0 0;
+                                        font-size:14px;
+                                        color:#dbeafe;
+                                    ">
+                                        Secure Account Verification
+                                    </p>
+
+                                </td>
+                            </tr>
+
+                            <!-- BODY -->
+                            <tr>
+                                <td style="padding:35px 30px 20px;">
+
+                                    <p style="
+                                        margin:0 0 15px;
+                                        font-size:17px;
+                                        color:#1e293b;
+                                        font-weight:bold;
+                                    ">
+                                        Hello,
+                                    </p>
+
+                                    <p style="
+                                        font-size:14px;
+                                        line-height:1.8;
+                                        color:#64748b;
+                                    ">
+                                        You have requested to reset your account
+                                        password. Use the verification code below
+                                        to continue resetting your password.
+                                    </p>
+
+                                    <!-- OTP SECTION -->
+                                    <div style="
+                                        margin:30px 0;
+                                        padding:25px 15px;
+                                        text-align:center;
+                                        background-color:#eff6ff;
+                                        border:1px solid #bfdbfe;
+                                        border-radius:12px;
+                                    ">
+
+                                        <p style="
+                                            margin:0 0 18px;
+                                            font-size:12px;
+                                            font-weight:bold;
+                                            letter-spacing:2px;
+                                            color:#2563eb;
+                                            text-transform:uppercase;
+                                        ">
+                                            Your Verification Code
+                                        </p>
+
+                                        <div class="otp-box" style="
+                                            display:inline-block;
+                                            padding:17px 22px;
+                                            background-color:#ffffff;
+                                            border:2px dashed #3b82f6;
+                                            border-radius:10px;
+                                        ">
+
+                                            <span class="otp-code" style="
+                                                display:inline-block;
+                                                font-size:36px;
+                                                font-weight:bold;
+                                                letter-spacing:9px;
+                                                color:#1d4ed8;
+                                            ">
+                                                {otp}
+                                            </span>
+
+                                        </div>
+
+                                        <p style="
+                                            margin:18px 0 0;
+                                            font-size:12px;
+                                            color:#64748b;
+                                        ">
+                                            Enter this code in your application.
+                                        </p>
+
+                                    </div>
+
+                                    <!-- EXPIRY NOTICE -->
+                                    <table width="100%" cellpadding="0"
+                                        cellspacing="0" border="0"
+                                        style="
+                                            background-color:#fff7ed;
+                                            border-left:4px solid #f59e0b;
+                                            border-radius:6px;
+                                        ">
+                                        <tr>
+                                            <td style="padding:15px;">
+
+                                                <p style="
+                                                    margin:0;
+                                                    font-size:14px;
+                                                    font-weight:bold;
+                                                    color:#9a3412;
+                                                ">
+                                                    OTP Expiration Notice
+                                                </p>
+
+                                                <p style="
+                                                    margin:7px 0 0;
+                                                    font-size:13px;
+                                                    line-height:1.6;
+                                                    color:#9a3412;
+                                                ">
+                                                    This OTP is valid for
+                                                    <strong>10 minutes</strong>
+                                                    only.
+                                                </p>
+
+                                            </td>
+                                        </tr>
+                                    </table>
+
+                                    <p style="
+                                        margin-top:25px;
+                                        font-size:13px;
+                                        line-height:1.7;
+                                        color:#64748b;
+                                    ">
+                                        If you did not request a password reset,
+                                        please ignore this email.
+                                        Never share your OTP with anyone.
+                                    </p>
+
+                                </td>
+                            </tr>
+
+                            <!-- FOOTER -->
+                            <tr>
+                                <td align="center"
+                                    style="
+                                        padding:24px 20px;
+                                        background-color:#f8fafc;
+                                        border-top:1px solid #e2e8f0;
+                                    ">
+
+                                    <p style="
+                                        margin:0;
+                                        font-size:13px;
+                                        font-weight:bold;
+                                        color:#334155;
+                                    ">
+                                        Bariflo Labs Technical Team
+                                    </p>
+
+                                    <p style="
+                                        margin:8px 0 0;
+                                        font-size:11px;
+                                        color:#94a3b8;
+                                    ">
+                                        © 2026 Bariflo Labs. All rights reserved.
+                                    </p>
+
+                                    <p style="
+                                        margin:8px 0 0;
+                                        font-size:11px;
+                                        color:#94a3b8;
+                                    ">
+                                        This is an automated security notification.
+                                    </p>
+
+                                </td>
+                            </tr>
+
+                        </table>
+
+                    </td>
+                </tr>
+
+            </table>
+
+        </body>
+        </html>
+        """
+
+        try:
+            send_mail(
+                subject=subject,
+                message=plain_message,
+                from_email=settings.DEFAULT_FROM_EMAIL,
+                recipient_list=[user.email],
+                html_message=html_message,
+                fail_silently=False,
+            )
+
+        except Exception:
+            user.reset_otp = None
+            user.reset_otp_created_at = None
+
+            user.save(
+                update_fields=[
+                    "reset_otp",
+                    "reset_otp_created_at",
+                    "updated_at",
+                ]
+            )
+
+            return Response(
+                {
+                    "success": False,
+                    "message": "Unable to send OTP email. Please try again.",
+                },
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
 
         return Response(
             {
                 "success": True,
-                "message": ("OTP has been sent to your " "registered email."),
+                "message": "OTP has been sent to your registered email.",
             },
             status=status.HTTP_200_OK,
         )
@@ -683,6 +980,8 @@ class ResetPasswordView(APIView):
 # ==========================================================
 #                    RESEND OTP
 # ==========================================================
+
+
 class ResendOTPView(APIView):
 
     permission_classes = [AllowAny]
@@ -712,7 +1011,6 @@ class ResendOTPView(APIView):
             user = User.objects.get(email__iexact=email)
 
         except User.DoesNotExist:
-
             return Response(
                 {
                     "success": True,
@@ -755,28 +1053,360 @@ class ResendOTPView(APIView):
         )
 
         # --------------------------------------------------
-        # Send email
+        # Email Subject
         # --------------------------------------------------
-        send_mail(
-            subject="Password Reset OTP",
-            message=(
-                f"Hello,\n\n"
-                f"Your new password reset OTP is: {otp}\n\n"
-                f"This OTP is valid for 10 minutes.\n\n"
-                f"If you did not request a password reset, "
-                f"please ignore this email.\n\n"
-                f"Regards,\n"
-                f"Bariflo Labs Technical Team"
-            ),
-            from_email=None,
-            recipient_list=[user.email],
-            fail_silently=False,
+        subject = "New Password Reset OTP - IOCL Water Treatment System"
+
+        # --------------------------------------------------
+        # Plain Text Message
+        # --------------------------------------------------
+        plain_message = (
+            f"Hello,\n\n"
+            f"Your new password reset verification code is: {otp}\n\n"
+            f"This verification code is valid for 10 minutes.\n\n"
+            f"If you did not request a password reset, "
+            f"please ignore this email.\n\n"
+            f"Regards,\n"
+            f"Bariflo Labs Technical Team"
         )
+
+        # --------------------------------------------------
+        # HTML Email Template
+        # --------------------------------------------------
+
+        html_message = f"""
+        <!DOCTYPE html>
+        <html>
+        <head>
+            <meta charset="UTF-8">
+            <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+            <style>
+                @keyframes pulse {{
+                    0% {{ transform: scale(1); }}
+                    50% {{ transform: scale(1.05); }}
+                    100% {{ transform: scale(1); }}
+                }}
+
+                @keyframes fadeIn {{
+                    from {{
+                        opacity: 0;
+                        transform: translateY(-15px);
+                    }}
+                    to {{
+                        opacity: 1;
+                        transform: translateY(0);
+                    }}
+                }}
+
+                @keyframes glow {{
+                    0% {{ box-shadow: 0 0 5px #60a5fa; }}
+                    50% {{ box-shadow: 0 0 18px #60a5fa; }}
+                    100% {{ box-shadow: 0 0 5px #60a5fa; }}
+                }}
+
+                .email-container {{
+                    animation: fadeIn 0.8s ease-in-out;
+                }}
+
+                .otp-box {{
+                    animation: pulse 2s infinite;
+                }}
+
+                .otp-code {{
+                    animation: glow 2s infinite;
+                }}
+
+                @media only screen and (max-width: 600px) {{
+                    .email-container {{
+                        width: 100% !important;
+                        padding: 20px !important;
+                    }}
+
+                    .otp-code {{
+                        font-size: 29px !important;
+                        letter-spacing: 6px !important;
+                    }}
+                }}
+            </style>
+        </head>
+
+        <body style="
+            margin: 0;
+            padding: 0;
+            background-color: #eef2f7;
+            font-family: Arial, Helvetica, sans-serif;
+        ">
+
+            <table width="100%" cellpadding="0" cellspacing="0"
+                border="0" style="background-color:#eef2f7; padding:35px 10px;">
+
+                <tr>
+                    <td align="center">
+
+                        <table class="email-container"
+                            width="560"
+                            cellpadding="0"
+                            cellspacing="0"
+                            border="0"
+                            style="
+                                max-width:560px;
+                                width:100%;
+                                background:#ffffff;
+                                border-radius:14px;
+                                overflow:hidden;
+                                box-shadow:0 8px 30px rgba(0,0,0,0.10);
+                            ">
+
+                            <!-- HEADER -->
+                            <tr>
+                                <td align="center"
+                                    style="
+                                        padding:38px 25px;
+                                        background-color:#123b70;
+                                        background-image:linear-gradient(135deg,#123b70,#0878c9);
+                                        color:#ffffff;
+                                    ">
+
+                                    <div style="
+                                        font-size:12px;
+                                        letter-spacing:3px;
+                                        font-weight:bold;
+                                        color:#bfdbfe;
+                                        margin-bottom:12px;
+                                    ">
+                                        BARIFLO LABS
+                                    </div>
+
+                                    <h1 style="
+                                        margin:0;
+                                        font-size:25px;
+                                        color:#ffffff;
+                                        font-weight:700;
+                                    ">
+                                        IOCL Water Treatment System
+                                    </h1>
+
+                                    <p style="
+                                        margin:12px 0 0;
+                                        font-size:14px;
+                                        color:#dbeafe;
+                                    ">
+                                        Secure Account Verification
+                                    </p>
+
+                                </td>
+                            </tr>
+
+                            <!-- BODY -->
+                            <tr>
+                                <td style="padding:35px 30px 20px;">
+
+                                    <p style="
+                                        margin:0 0 15px;
+                                        font-size:17px;
+                                        color:#1e293b;
+                                        font-weight:bold;
+                                    ">
+                                        Hello,
+                                    </p>
+
+                                    <p style="
+                                        font-size:14px;
+                                        line-height:1.8;
+                                        color:#64748b;
+                                    ">
+                                        You requested a new password reset
+                                        verification code. Use the OTP below
+                                        to continue resetting your password.
+                                    </p>
+
+                                    <!-- OTP SECTION -->
+                                    <div style="
+                                        margin:30px 0;
+                                        padding:25px 15px;
+                                        text-align:center;
+                                        background-color:#eff6ff;
+                                        border:1px solid #bfdbfe;
+                                        border-radius:12px;
+                                    ">
+
+                                        <p style="
+                                            margin:0 0 18px;
+                                            font-size:12px;
+                                            font-weight:bold;
+                                            letter-spacing:2px;
+                                            color:#2563eb;
+                                            text-transform:uppercase;
+                                        ">
+                                            Your New Verification Code
+                                        </p>
+
+                                        <div class="otp-box" style="
+                                            display:inline-block;
+                                            padding:17px 22px;
+                                            background-color:#ffffff;
+                                            border:2px dashed #3b82f6;
+                                            border-radius:10px;
+                                        ">
+
+                                            <span class="otp-code" style="
+                                                display:inline-block;
+                                                font-size:36px;
+                                                font-weight:bold;
+                                                letter-spacing:9px;
+                                                color:#1d4ed8;
+                                            ">
+                                                {otp}
+                                            </span>
+
+                                        </div>
+
+                                        <p style="
+                                            margin:18px 0 0;
+                                            font-size:12px;
+                                            color:#64748b;
+                                        ">
+                                            Enter this code in your application.
+                                        </p>
+
+                                    </div>
+
+                                    <!-- EXPIRY NOTICE -->
+                                    <table width="100%" cellpadding="0"
+                                        cellspacing="0" border="0"
+                                        style="
+                                            background-color:#fff7ed;
+                                            border-left:4px solid #f59e0b;
+                                            border-radius:6px;
+                                        ">
+                                        <tr>
+                                            <td style="padding:15px;">
+
+                                                <p style="
+                                                    margin:0;
+                                                    font-size:14px;
+                                                    font-weight:bold;
+                                                    color:#9a3412;
+                                                ">
+                                                    OTP Expiration Notice
+                                                </p>
+
+                                                <p style="
+                                                    margin:7px 0 0;
+                                                    font-size:13px;
+                                                    line-height:1.6;
+                                                    color:#9a3412;
+                                                ">
+                                                    This OTP is valid for
+                                                    <strong>10 minutes</strong>
+                                                    only. Your previous OTP is
+                                                    no longer valid.
+                                                </p>
+
+                                            </td>
+                                        </tr>
+                                    </table>
+
+                                    <p style="
+                                        margin-top:25px;
+                                        font-size:13px;
+                                        line-height:1.7;
+                                        color:#64748b;
+                                    ">
+                                        If you did not request this password
+                                        reset, please ignore this email.
+                                        Never share your OTP with anyone.
+                                    </p>
+
+                                </td>
+                            </tr>
+
+                            <!-- FOOTER -->
+                            <tr>
+                                <td align="center"
+                                    style="
+                                        padding:24px 20px;
+                                        background-color:#f8fafc;
+                                        border-top:1px solid #e2e8f0;
+                                    ">
+
+                                    <p style="
+                                        margin:0;
+                                        font-size:13px;
+                                        font-weight:bold;
+                                        color:#334155;
+                                    ">
+                                        Bariflo Labs Technical Team
+                                    </p>
+
+                                    <p style="
+                                        margin:8px 0 0;
+                                        font-size:11px;
+                                        color:#94a3b8;
+                                    ">
+                                        © 2026 Bariflo Labs. All rights reserved.
+                                    </p>
+
+                                    <p style="
+                                        margin:8px 0 0;
+                                        font-size:11px;
+                                        color:#94a3b8;
+                                    ">
+                                        This is an automated security notification.
+                                    </p>
+
+                                </td>
+                            </tr>
+
+                        </table>
+
+                    </td>
+                </tr>
+
+            </table>
+
+        </body>
+        </html>
+        """
+
+        # --------------------------------------------------
+        # Send Email
+        # --------------------------------------------------
+        try:
+            send_mail(
+                subject=subject,
+                message=plain_message,
+                from_email=settings.DEFAULT_FROM_EMAIL,
+                recipient_list=[user.email],
+                html_message=html_message,
+                fail_silently=False,
+            )
+
+        except Exception:
+            user.reset_otp = None
+            user.reset_otp_created_at = None
+
+            user.save(
+                update_fields=[
+                    "reset_otp",
+                    "reset_otp_created_at",
+                    "updated_at",
+                ]
+            )
+
+            return Response(
+                {
+                    "success": False,
+                    "message": "Unable to send OTP email. Please try again.",
+                },
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
 
         return Response(
             {
                 "success": True,
-                "message": ("A new OTP has been sent to your " "registered email."),
+                "message": ("A new OTP has been sent to your registered email."),
             },
             status=status.HTTP_200_OK,
         )

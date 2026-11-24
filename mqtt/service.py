@@ -502,7 +502,7 @@ class MQTTService:
         # ======================================================
         # MQTT CONNECTION RESTORED - ONLINE
         # ======================================================
-                
+
         if status_value == "ONLINE":
 
             alert_type = AlertType.objects.filter(
@@ -542,7 +542,6 @@ class MQTTService:
 
             return
 
-        
         # ======================================================
         # MQTT CONNECTION LOST - OFFLINE
         # ======================================================
@@ -655,11 +654,10 @@ class MQTTService:
             stage.name if stage else "Not mapped",
         )
 
-
     # ------------------------------------------------------------------
     # ALERT Handler
     # ------------------------------------------------------------------
-    
+
     def handle_alert_message(self, topic, payload, controller_id):
 
         try:
@@ -741,9 +739,9 @@ class MQTTService:
         device_id = str(data.get("device_id") or controller_id).strip()
         reason = str(data.get("reason") or "").strip()
 
-        severity = str(
-            data.get("severity") or config["default_severity"]
-        ).strip().upper()
+        severity = (
+            str(data.get("severity") or config["default_severity"]).strip().upper()
+        )
 
         if severity not in ["LOW", "MEDIUM", "HIGH", "CRITICAL"]:
             severity = config["default_severity"]
@@ -783,7 +781,6 @@ class MQTTService:
                 event,
                 controller_id,
             )
-
 
     # ------------------------------------------------------------------
     #                               Main message router
@@ -825,7 +822,6 @@ class MQTTService:
             )
             logger.info("CONTROLLER STATUS RECEIVED | %s", controller_id)
 
-        
         elif message_type == "alert":
             self.handle_alert_message(
                 topic=topic,
