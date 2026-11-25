@@ -1064,8 +1064,6 @@ class StageBatchProcessEquipmentExecution(models.Model):
 
 
 
-
-
 class StageEquipmentConfig(models.Model):
 
     STATE_CHOICES = [

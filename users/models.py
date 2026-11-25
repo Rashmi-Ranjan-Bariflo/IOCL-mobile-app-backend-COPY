@@ -6,7 +6,7 @@ from django.contrib.auth.models import (
 )
 
 
-class UserManager(BaseUserManager):
+class UserManager(BaseUserManager):                                                                
 
     def create_user(self, email, password=None, **extra_fields):
 
