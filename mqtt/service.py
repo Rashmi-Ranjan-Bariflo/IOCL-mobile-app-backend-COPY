@@ -477,7 +477,7 @@ class MQTTService:
     # ------------------------------------------------------------------
     # POWER Handler  ←  METHOD
     # ------------------------------------------------------------------
-
+    
     def handle_power_message(self, topic, payload, controller_id):
 
         try:
@@ -490,6 +490,10 @@ class MQTTService:
             logger.warning("POWER payload must be a JSON object")
             return
 
+        if not controller_id:
+            logger.warning("Controller ID missing in POWER message")
+            return
+
         event = str(data.get("event", "")).strip().upper()
         reason = str(data.get("reason", "")).strip().upper()
         status_value = str(data.get("status", "")).strip().upper()
@@ -499,6 +503,8 @@ class MQTTService:
             controller_id__iexact=controller_id
         ).first()
 
+        triggered_at = timezone.now()
+
         # ======================================================
         # MQTT CONNECTION RESTORED - ONLINE
         # ======================================================
@@ -507,6 +513,7 @@ class MQTTService:
 
             alert_type = AlertType.objects.filter(
                 code="MQTT_CONNECTION_RESTORED",
+                category="SYSTEM",
                 is_active=True,
             ).first()
 
@@ -515,9 +522,21 @@ class MQTTService:
                 return
 
             title = "Controller ONLINE"
-            message = f"Controller {device_id} is ONLINE. MQTT connection restored."
 
-            Alert.objects.create(
+            message = (
+                f"Controller {device_id} is back ONLINE. "
+                "MQTT communication has been restored."
+            )
+
+            remarks = (
+                f"Controller: {controller_id}\n"
+                f"Device: {device_id}\n"
+                f"Status: {status_value}\n"
+                f"Topic: {topic}\n"
+                "Event: MQTT_CONNECTION_RESTORED"
+            )
+
+            alert = Alert.objects.create(
                 stage=stage,
                 alert_type=alert_type,
                 title=title,
@@ -525,18 +544,13 @@ class MQTTService:
                 source="SYSTEM",
                 severity="MEDIUM",
                 status="ACTIVE",
-                triggered_at=timezone.now(),
-                remarks=(
-                    f"Controller: {controller_id} | "
-                    f"Device: {device_id} | "
-                    f"Status: {status_value} | "
-                    f"Topic: {topic} | "
-                    f"Payload: {json.dumps(data)}"
-                ),
+                triggered_at=triggered_at,
+                remarks=remarks,
             )
 
             logger.info(
-                "CONTROLLER ONLINE ALERT CREATED | Device: %s",
+                "CONTROLLER ONLINE ALERT CREATED | Alert ID: %s | Device: %s",
+                alert.id,
                 device_id,
             )
 
@@ -559,7 +573,20 @@ class MQTTService:
                 return
 
             title = "Controller OFFLINE"
-            message = f"Controller {device_id} is OFFLINE due to MQTT connection loss."
+
+            message = (
+                f"Controller {device_id} is OFFLINE. "
+                "MQTT communication has been interrupted."
+            )
+
+            remarks = (
+                f"Controller: {controller_id}\n"
+                f"Device: {device_id}\n"
+                f"Status: {status_value or 'UNKNOWN'}\n"
+                f"Reason: {reason.replace('_', ' ').title() if reason else 'Not provided'}\n"
+                f"Topic: {topic}\n"
+                "Event: MQTT_CONNECTION_LOST"
+            )
 
             alert = Alert.objects.create(
                 stage=stage,
@@ -569,15 +596,8 @@ class MQTTService:
                 source="SYSTEM",
                 severity="HIGH",
                 status="ACTIVE",
-                triggered_at=timezone.now(),
-                remarks=(
-                    f"Controller: {controller_id} | "
-                    f"Device: {device_id} | "
-                    f"Status: {status_value} | "
-                    f"Reason: {reason} | "
-                    f"Topic: {topic} | "
-                    f"Payload: {json.dumps(data)}"
-                ),
+                triggered_at=triggered_at,
+                remarks=remarks,
             )
 
             logger.info(
@@ -589,7 +609,7 @@ class MQTTService:
             return
 
         # ======================================================
-        #               ACTUAL POWER ON / OFF
+        # ACTUAL POWER ON / OFF
         # ======================================================
 
         if event in ("POWER_ON", "ON", "POWERON", "POWER_RESTORED"):
@@ -597,22 +617,33 @@ class MQTTService:
             alert_code = "POWER_ON"
             title = "Stage Power ON"
             severity = "MEDIUM"
-            message = f"Power restored on device {device_id}"
+
+            message = (
+                f"Power supply has been restored to device {device_id}."
+            )
 
         elif event in ("POWER_OFF", "OFF", "POWEROFF", "POWER_LOST"):
 
             alert_code = "POWER_OFF"
             title = "Stage Power OFF"
             severity = "HIGH"
-            message = f"Power lost on device {device_id}"
+
+            message = (
+                f"Power supply to device {device_id} has been interrupted."
+            )
 
         else:
+
             logger.warning(
-                "Unknown POWER event '%s' from %s",
+                "Unknown POWER event '%s' from controller %s",
                 event,
                 controller_id,
             )
             return
+
+        # ======================================================
+        # FETCH STAGE ALERT TYPE
+        # ======================================================
 
         alert_type = AlertType.objects.filter(
             code=alert_code,
@@ -627,7 +658,27 @@ class MQTTService:
             )
             return
 
-        Alert.objects.create(
+        # ======================================================
+        # BUILD LINE-BY-LINE REMARKS
+        # ======================================================
+
+        remarks = (
+            f"Controller: {controller_id}\n"
+            f"Stage: {stage.name if stage else 'Not mapped'}\n"
+            f"Device: {device_id}\n"
+            f"Status: {status_value or 'Not provided'}\n"
+            f"Topic: {topic}\n"
+            f"Event: {event}"
+        )
+
+        if reason:
+            remarks += f"\nReason: {reason.replace('_', ' ').title()}"
+
+        # ======================================================
+        # CREATE POWER ALERT
+        # ======================================================
+
+        alert = Alert.objects.create(
             stage=stage,
             alert_type=alert_type,
             title=title,
@@ -635,29 +686,65 @@ class MQTTService:
             source="SYSTEM",
             severity=severity,
             status="ACTIVE",
-            triggered_at=timezone.now(),
-            remarks=(
-                f"Controller: {controller_id} | "
-                f"Stage: {stage.name if stage else 'Not mapped'} | "
-                f"Device: {device_id} | "
-                f"Status: {status_value} | "
-                f"Reason: {reason} | "
-                f"Topic: {topic} | "
-                f"Payload: {json.dumps(data)}"
-            ),
+            triggered_at=triggered_at,
+            remarks=remarks,
         )
 
         logger.info(
-            "%s ALERT CREATED | Device: %s | Stage: %s",
+            "%s ALERT CREATED | Alert ID: %s | Device: %s | Stage: %s",
             alert_code,
+            alert.id,
             device_id,
             stage.name if stage else "Not mapped",
         )
 
+
+        # ======================================================
+        # FETCH STAGE ALERT TYPE
+        # ======================================================
+
+        alert_type = AlertType.objects.filter(
+            code=alert_code,
+            category="STAGE",
+            is_active=True,
+        ).first()
+
+        if not alert_type:
+            logger.error(
+                "AlertType with code=%s and category=STAGE not found",
+                alert_code,
+            )
+            return
+
+        # ======================================================
+        # CREATE POWER ALERT
+        # ======================================================
+
+        alert = Alert.objects.create(
+            stage=stage,
+            alert_type=alert_type,
+            title=title,
+            message=message,
+            source="SYSTEM",
+            severity=severity,
+            status="ACTIVE",
+            triggered_at=triggered_at,
+            remarks=remarks,
+        )
+
+        logger.info(
+            "%s ALERT CREATED | Alert ID: %s | Device: %s | Stage: %s",
+            alert_code,
+            alert.id,
+            device_id,
+            stage.name if stage else "Not mapped",
+        )
+
+
     # ------------------------------------------------------------------
     # ALERT Handler
     # ------------------------------------------------------------------
-
+    
     def handle_alert_message(self, topic, payload, controller_id):
 
         try:
@@ -707,6 +794,12 @@ class MQTTService:
                 "message": "The next treatment cycle cannot start because the previous cycle is still incomplete.",
                 "default_severity": "CRITICAL",
             },
+            "COMMAND_REJECTED": {
+                "alert_code": "COMMAND_REJECTED",
+                "title": "Equipment Command Rejected",
+                "message": "Controller rejected an equipment command.",
+                "default_severity": "WARNING",
+            },
         }
 
         if event not in supported_events:
@@ -746,6 +839,33 @@ class MQTTService:
         if severity not in ["LOW", "MEDIUM", "HIGH", "CRITICAL"]:
             severity = config["default_severity"]
 
+        remarks = config["message"]
+
+        if event == "COMMAND_REJECTED" and reason:
+            remarks = (
+                f"Controller {controller_id} rejected the requested command. "
+                f"Reason: {reason.replace('_', ' ').title()}."
+            )
+
+        elif event == "POWER_ON":
+            remarks = (
+                f"Controller {controller_id} reported that the equipment "
+                "is ONLINE. Power ON event received successfully through MQTT."
+            )
+
+        elif event == "POWER_OFF":
+            remarks = (
+                f"Controller {controller_id} reported that the equipment "
+                "is OFFLINE. Power OFF event received through MQTT."
+            )
+
+        remarks = (
+            f"{remarks} "
+            f"Device: {device_id}. "
+            f"Communication: MQTT. "
+            f"Topic: {topic}."
+        )
+
         try:
             alert = Alert.objects.create(
                 stage=stage,
@@ -756,15 +876,7 @@ class MQTTService:
                 severity=severity,
                 status="ACTIVE",
                 triggered_at=timezone.now(),
-                remarks=(
-                    f"Controller: {controller_id} | "
-                    f"Device: {device_id} | "
-                    f"Event: {event} | "
-                    f"Reason: {reason} | "
-                    f"RTC Valid: {data.get('rtc_valid')} | "
-                    f"Topic: {topic} | "
-                    f"Payload: {json.dumps(data)}"
-                ),
+                remarks=remarks,
             )
 
             logger.info(
@@ -781,6 +893,7 @@ class MQTTService:
                 event,
                 controller_id,
             )
+
 
     # ------------------------------------------------------------------
     #                               Main message router
