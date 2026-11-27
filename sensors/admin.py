@@ -34,7 +34,10 @@ class SensorTypeAdmin(admin.ModelAdmin):
         "description",
     )
 
-    list_filter = ("is_active",)
+    list_filter = (
+        "is_active",
+        "created_at",
+    )
 
     ordering = ("-created_at",)
 
@@ -57,6 +60,8 @@ class SensorAdmin(admin.ModelAdmin):
         "sensor_type",
         "equipment",
         "unit",
+        "min_value",
+        "max_value",
         "status",
         "is_active",
         "created_at",
@@ -71,16 +76,17 @@ class SensorAdmin(admin.ModelAdmin):
     search_fields = (
         "name",
         "code",
-        "serial_number",
-        "manufacturer",
-        "model_number",
-        "location",
+        "sensor_type__name",
+        "sensor_type__code",
+        "equipment__name",
+        "equipment__code",
     )
 
     list_filter = (
         "status",
         "is_active",
         "sensor_type",
+        "created_at",
     )
 
     ordering = ("-created_at",)
@@ -93,6 +99,48 @@ class SensorAdmin(admin.ModelAdmin):
     autocomplete_fields = (
         "sensor_type",
         "equipment",
+    )
+
+    fieldsets = (
+        (
+            "Basic Information",
+            {
+                "fields": (
+                    "name",
+                    "code",
+                    "sensor_type",
+                    "equipment",
+                )
+            },
+        ),
+        (
+            "Measurement Configuration",
+            {
+                "fields": (
+                    "unit",
+                    "min_value",
+                    "max_value",
+                )
+            },
+        ),
+        (
+            "Status Information",
+            {
+                "fields": (
+                    "status",
+                    "is_active",
+                )
+            },
+        ),
+        (
+            "Timestamps",
+            {
+                "fields": (
+                    "created_at",
+                    "updated_at",
+                )
+            },
+        ),
     )
 
 
@@ -121,6 +169,8 @@ class SensorReadingAdmin(admin.ModelAdmin):
     search_fields = (
         "sensor__name",
         "sensor__code",
+        "sensor__equipment__name",
+        "sensor__equipment__code",
         "source",
         "raw_value",
     )
@@ -138,3 +188,5 @@ class SensorReadingAdmin(admin.ModelAdmin):
     autocomplete_fields = ("sensor",)
 
     date_hierarchy = "recorded_at"
+
+    list_per_page = 25

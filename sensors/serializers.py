@@ -49,10 +49,7 @@ class SensorTypeSerializer(serializers.ModelSerializer):
         return value
 
     def validate_default_unit(self, value):
-        if value:
-            return value.strip()
-
-        return value
+        return value.strip() if value else value
 
 
 # ==========================================================
@@ -70,6 +67,21 @@ class SensorSerializer(serializers.ModelSerializer):
         read_only=True,
     )
 
+    equipment_code = serializers.CharField(
+        source="equipment.code",
+        read_only=True,
+    )
+
+    controller_name = serializers.CharField(
+        source="controller.name",
+        read_only=True,
+    )
+
+    controller_code = serializers.CharField(
+        source="controller.code",
+        read_only=True,
+    )
+
     class Meta:
         model = Sensor
 
@@ -81,16 +93,19 @@ class SensorSerializer(serializers.ModelSerializer):
             "sensor_type_name",
             "equipment",
             "equipment_name",
-            "description",
-            "location",
-            "manufacturer",
-            "model_number",
-            "serial_number",
+            "equipment_code",
+            "controller",
+            "controller_name",
+            "controller_code",
             "unit",
             "min_value",
             "max_value",
+            "mqtt_topic",
             "status",
             "is_active",
+            "last_reading_at",
+            "last_calibrated_at",
+            "next_calibration_at",
             "created_at",
             "updated_at",
         ]
@@ -99,6 +114,10 @@ class SensorSerializer(serializers.ModelSerializer):
             "id",
             "sensor_type_name",
             "equipment_name",
+            "equipment_code",
+            "controller_name",
+            "controller_code",
+            "last_reading_at",
             "created_at",
             "updated_at",
         ]
@@ -119,20 +138,8 @@ class SensorSerializer(serializers.ModelSerializer):
 
         return value
 
-    def validate_min_value(self, value):
-        if value is not None:
-            max_value = self.initial_data.get("max_value")
-
-            if max_value is not None:
-                try:
-                    if float(value) >= float(max_value):
-                        raise serializers.ValidationError(
-                            "Minimum value must be less than maximum value."
-                        )
-                except (ValueError, TypeError):
-                    pass
-
-        return value
+    def validate_mqtt_topic(self, value):
+        return value.strip() if value else value
 
     def validate(self, attrs):
 
@@ -148,7 +155,7 @@ class SensorSerializer(serializers.ModelSerializer):
 
         if min_value is not None and max_value is not None and min_value >= max_value:
             raise serializers.ValidationError(
-                {"max_value": ("Maximum value must be greater " "than minimum value.")}
+                {"max_value": ("Maximum value must be greater than minimum value.")}
             )
 
         return attrs
@@ -169,6 +176,11 @@ class SensorReadingSerializer(serializers.ModelSerializer):
         read_only=True,
     )
 
+    equipment_name = serializers.CharField(
+        source="sensor.equipment.name",
+        read_only=True,
+    )
+
     class Meta:
         model = SensorReading
 
@@ -177,6 +189,7 @@ class SensorReadingSerializer(serializers.ModelSerializer):
             "sensor",
             "sensor_name",
             "sensor_code",
+            "equipment_name",
             "value",
             "unit",
             "status",
@@ -190,10 +203,13 @@ class SensorReadingSerializer(serializers.ModelSerializer):
             "id",
             "sensor_name",
             "sensor_code",
+            "equipment_name",
+            "status",
             "created_at",
         ]
 
     def validate_source(self, value):
+
         value = value.strip().upper()
 
         allowed_sources = [
@@ -211,12 +227,12 @@ class SensorReadingSerializer(serializers.ModelSerializer):
 
         sensor = attrs.get(
             "sensor",
-            getattr(self.instance, "sensor", None) if self.instance else None,
+            self.instance.sensor if self.instance else None,
         )
 
         value = attrs.get(
             "value",
-            getattr(self.instance, "value", None) if self.instance else None,
+            self.instance.value if self.instance else None,
         )
 
         if sensor and value is not None:
@@ -229,5 +245,8 @@ class SensorReadingSerializer(serializers.ModelSerializer):
 
             else:
                 attrs["status"] = "NORMAL"
+
+        if sensor and not attrs.get("unit"):
+            attrs["unit"] = sensor.unit
 
         return attrs

@@ -295,7 +295,6 @@ class WaterQualityReadingListCreateView(APIView):
 #              WATER QUALITY READING DETAIL
 # ==========================================================
 
-
 class WaterQualityReadingDetailView(APIView):
 
     def get_object(self, pk):

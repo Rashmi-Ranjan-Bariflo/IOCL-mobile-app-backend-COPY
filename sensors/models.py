@@ -48,14 +48,9 @@ class Sensor(models.Model):
     code = models.CharField(max_length=100, unique=True,)
     sensor_type = models.ForeignKey(SensorType, on_delete=models.PROTECT, related_name="sensors",)
     equipment = models.ForeignKey("equipment.Equipment", on_delete=models.CASCADE, related_name="sensors",)
-    description = models.TextField(blank=True, null=True,)
-    location = models.CharField(max_length=255, blank=True, null=True,)
-    manufacturer = models.CharField(max_length=150, blank=True, null=True,)
-    model_number = models.CharField(max_length=150, blank=True, null=True,)
-    serial_number = models.CharField(max_length=150, blank=True, null=True,)
     unit = models.CharField(max_length=50, blank=True, null=True,)
-    min_value = models.FloatField(blank=True, null=True,)
-    max_value = models.FloatField(blank=True, null=True,)
+    min_value = models.DecimalField(max_digits=12,decimal_places=4,blank=True,null=True,)
+    max_value = models.DecimalField(max_digits=12,decimal_places=4,blank=True,null=True,)
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default="ACTIVE",)
     is_active = models.BooleanField(default=True,)
     created_at = models.DateTimeField(auto_now_add=True,)
@@ -95,8 +90,13 @@ class SensorReading(models.Model):
         ("HIGH", "High"),
         ("CRITICAL", "Critical"),
     ]
+    SOURCE_CHOICES = [
+        ("MQTT", "MQTT"),
+        ("MANUAL", "Manual"),
+        ("API", "API"),
+    ]
     sensor = models.ForeignKey(Sensor,on_delete=models.CASCADE,related_name="readings",)
-    value = models.FloatField()
+    value = models.DecimalField(max_digits=12,decimal_places=4,)
     unit = models.CharField(max_length=50, blank=True, null=True,)
     status = models.CharField(max_length=20, choices=STATUS_CHOICES,default="NORMAL",)
     recorded_at = models.DateTimeField(db_index=True,)

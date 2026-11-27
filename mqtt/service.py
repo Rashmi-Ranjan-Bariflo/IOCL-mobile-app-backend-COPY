@@ -477,7 +477,7 @@ class MQTTService:
     # ------------------------------------------------------------------
     # POWER Handler  ←  METHOD
     # ------------------------------------------------------------------
-    
+
     def handle_power_message(self, topic, payload, controller_id):
 
         try:
@@ -618,9 +618,7 @@ class MQTTService:
             title = "Stage Power ON"
             severity = "MEDIUM"
 
-            message = (
-                f"Power supply has been restored to device {device_id}."
-            )
+            message = f"Power supply has been restored to device {device_id}."
 
         elif event in ("POWER_OFF", "OFF", "POWEROFF", "POWER_LOST"):
 
@@ -628,9 +626,7 @@ class MQTTService:
             title = "Stage Power OFF"
             severity = "HIGH"
 
-            message = (
-                f"Power supply to device {device_id} has been interrupted."
-            )
+            message = f"Power supply to device {device_id} has been interrupted."
 
         else:
 
@@ -698,7 +694,6 @@ class MQTTService:
             stage.name if stage else "Not mapped",
         )
 
-
         # ======================================================
         # FETCH STAGE ALERT TYPE
         # ======================================================
@@ -740,11 +735,10 @@ class MQTTService:
             stage.name if stage else "Not mapped",
         )
 
-
     # ------------------------------------------------------------------
     # ALERT Handler
     # ------------------------------------------------------------------
-    
+
     def handle_alert_message(self, topic, payload, controller_id):
 
         try:
@@ -893,7 +887,6 @@ class MQTTService:
                 event,
                 controller_id,
             )
-
 
     # ------------------------------------------------------------------
     #                               Main message router

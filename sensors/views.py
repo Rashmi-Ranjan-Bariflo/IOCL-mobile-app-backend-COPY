@@ -1,3 +1,7 @@
+
+from django.db import transaction
+from django.utils import timezone
+
 from rest_framework import status
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -19,9 +23,7 @@ from .serializers import (
 #                    SENSOR TYPE LIST / CREATE
 # ==========================================================
 class SensorTypeListCreateView(APIView):
-    # ---------------------------------
-    # GET
-    # ---------------------------------
+
     def get(self, request):
 
         sensor_types = SensorType.objects.all()
@@ -40,16 +42,15 @@ class SensorTypeListCreateView(APIView):
             },
             status=status.HTTP_200_OK,
         )
-    # --------------------------------
-    # POST
-    # --------------------------------
+
     def post(self, request):
 
         serializer = SensorTypeSerializer(data=request.data)
 
         if serializer.is_valid():
 
-            sensor_type = serializer.save()
+            with transaction.atomic():
+                sensor_type = serializer.save()
 
             return Response(
                 {
@@ -87,7 +88,7 @@ class SensorTypeDetailView(APIView):
 
         sensor_type = self.get_object(pk)
 
-        if not sensor_type:
+        if sensor_type is None:
             return Response(
                 {
                     "success": False,
@@ -101,6 +102,7 @@ class SensorTypeDetailView(APIView):
         return Response(
             {
                 "success": True,
+                "message": "Sensor type retrieved successfully.",
                 "data": serializer.data,
             },
             status=status.HTTP_200_OK,
@@ -110,7 +112,7 @@ class SensorTypeDetailView(APIView):
 
         sensor_type = self.get_object(pk)
 
-        if not sensor_type:
+        if sensor_type is None:
             return Response(
                 {
                     "success": False,
@@ -126,7 +128,8 @@ class SensorTypeDetailView(APIView):
 
         if serializer.is_valid():
 
-            sensor_type = serializer.save()
+            with transaction.atomic():
+                sensor_type = serializer.save()
 
             return Response(
                 {
@@ -150,7 +153,7 @@ class SensorTypeDetailView(APIView):
 
         sensor_type = self.get_object(pk)
 
-        if not sensor_type:
+        if sensor_type is None:
             return Response(
                 {
                     "success": False,
@@ -167,7 +170,8 @@ class SensorTypeDetailView(APIView):
 
         if serializer.is_valid():
 
-            sensor_type = serializer.save()
+            with transaction.atomic():
+                sensor_type = serializer.save()
 
             return Response(
                 {
@@ -191,7 +195,7 @@ class SensorTypeDetailView(APIView):
 
         sensor_type = self.get_object(pk)
 
-        if not sensor_type:
+        if sensor_type is None:
             return Response(
                 {
                     "success": False,
@@ -200,7 +204,17 @@ class SensorTypeDetailView(APIView):
                 status=status.HTTP_404_NOT_FOUND,
             )
 
-        sensor_type.delete()
+        try:
+            sensor_type.delete()
+
+        except Exception:
+            return Response(
+                {
+                    "success": False,
+                    "message": "Unable to delete sensor type because it is in use.",
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         return Response(
             {
@@ -221,7 +235,40 @@ class SensorListCreateView(APIView):
         sensors = Sensor.objects.select_related(
             "sensor_type",
             "equipment",
+            "controller",
         ).all()
+
+        sensor_type_id = request.query_params.get("sensor_type")
+        equipment_id = request.query_params.get("equipment")
+        controller_id = request.query_params.get("controller")
+        sensor_status = request.query_params.get("status")
+        is_active = request.query_params.get("is_active")
+
+        if sensor_type_id:
+            sensors = sensors.filter(sensor_type_id=sensor_type_id)
+
+        if equipment_id:
+            sensors = sensors.filter(equipment_id=equipment_id)
+
+        if controller_id:
+            sensors = sensors.filter(controller_id=controller_id)
+
+        if sensor_status:
+            sensors = sensors.filter(status=sensor_status)
+
+        if is_active is not None:
+            if is_active.lower() in ("true", "1"):
+                sensors = sensors.filter(is_active=True)
+            elif is_active.lower() in ("false", "0"):
+                sensors = sensors.filter(is_active=False)
+            else:
+                return Response(
+                    {
+                        "success": False,
+                        "message": "is_active must be true or false.",
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
 
         serializer = SensorSerializer(
             sensors,
@@ -244,7 +291,8 @@ class SensorListCreateView(APIView):
 
         if serializer.is_valid():
 
-            sensor = serializer.save()
+            with transaction.atomic():
+                sensor = serializer.save()
 
             return Response(
                 {
@@ -276,6 +324,7 @@ class SensorDetailView(APIView):
             return Sensor.objects.select_related(
                 "sensor_type",
                 "equipment",
+                "controller",
             ).get(pk=pk)
 
         except Sensor.DoesNotExist:
@@ -285,7 +334,7 @@ class SensorDetailView(APIView):
 
         sensor = self.get_object(pk)
 
-        if not sensor:
+        if sensor is None:
             return Response(
                 {
                     "success": False,
@@ -299,6 +348,7 @@ class SensorDetailView(APIView):
         return Response(
             {
                 "success": True,
+                "message": "Sensor retrieved successfully.",
                 "data": serializer.data,
             },
             status=status.HTTP_200_OK,
@@ -308,7 +358,7 @@ class SensorDetailView(APIView):
 
         sensor = self.get_object(pk)
 
-        if not sensor:
+        if sensor is None:
             return Response(
                 {
                     "success": False,
@@ -324,7 +374,8 @@ class SensorDetailView(APIView):
 
         if serializer.is_valid():
 
-            sensor = serializer.save()
+            with transaction.atomic():
+                sensor = serializer.save()
 
             return Response(
                 {
@@ -348,7 +399,7 @@ class SensorDetailView(APIView):
 
         sensor = self.get_object(pk)
 
-        if not sensor:
+        if sensor is None:
             return Response(
                 {
                     "success": False,
@@ -365,7 +416,8 @@ class SensorDetailView(APIView):
 
         if serializer.is_valid():
 
-            sensor = serializer.save()
+            with transaction.atomic():
+                sensor = serializer.save()
 
             return Response(
                 {
@@ -389,7 +441,7 @@ class SensorDetailView(APIView):
 
         sensor = self.get_object(pk)
 
-        if not sensor:
+        if sensor is None:
             return Response(
                 {
                     "success": False,
@@ -418,15 +470,23 @@ class SensorReadingListCreateView(APIView):
 
         readings = SensorReading.objects.select_related(
             "sensor",
+            "sensor__sensor_type",
+            "sensor__equipment",
+            "sensor__controller",
         ).all()
 
-        # --------------------------------------------------
-        # Optional sensor filter
-        # --------------------------------------------------
         sensor_id = request.query_params.get("sensor")
+        reading_status = request.query_params.get("status")
+        source = request.query_params.get("source")
 
         if sensor_id:
             readings = readings.filter(sensor_id=sensor_id)
+
+        if reading_status:
+            readings = readings.filter(status=reading_status)
+
+        if source:
+            readings = readings.filter(source=source.upper())
 
         serializer = SensorReadingSerializer(
             readings,
@@ -449,7 +509,15 @@ class SensorReadingListCreateView(APIView):
 
         if serializer.is_valid():
 
-            reading = serializer.save()
+            with transaction.atomic():
+
+                reading = serializer.save()
+
+                Sensor.objects.filter(
+                    pk=reading.sensor_id
+                ).update(
+                    last_reading_at=timezone.now()
+                )
 
             return Response(
                 {
@@ -480,6 +548,9 @@ class SensorReadingDetailView(APIView):
         try:
             return SensorReading.objects.select_related(
                 "sensor",
+                "sensor__sensor_type",
+                "sensor__equipment",
+                "sensor__controller",
             ).get(pk=pk)
 
         except SensorReading.DoesNotExist:
@@ -489,7 +560,7 @@ class SensorReadingDetailView(APIView):
 
         reading = self.get_object(pk)
 
-        if not reading:
+        if reading is None:
             return Response(
                 {
                     "success": False,
@@ -503,6 +574,7 @@ class SensorReadingDetailView(APIView):
         return Response(
             {
                 "success": True,
+                "message": "Sensor reading retrieved successfully.",
                 "data": serializer.data,
             },
             status=status.HTTP_200_OK,
@@ -512,7 +584,7 @@ class SensorReadingDetailView(APIView):
 
         reading = self.get_object(pk)
 
-        if not reading:
+        if reading is None:
             return Response(
                 {
                     "success": False,
@@ -528,7 +600,15 @@ class SensorReadingDetailView(APIView):
 
         if serializer.is_valid():
 
-            reading = serializer.save()
+            with transaction.atomic():
+
+                reading = serializer.save()
+
+                Sensor.objects.filter(
+                    pk=reading.sensor_id
+                ).update(
+                    last_reading_at=timezone.now()
+                )
 
             return Response(
                 {
@@ -552,7 +632,7 @@ class SensorReadingDetailView(APIView):
 
         reading = self.get_object(pk)
 
-        if not reading:
+        if reading is None:
             return Response(
                 {
                     "success": False,
@@ -569,7 +649,15 @@ class SensorReadingDetailView(APIView):
 
         if serializer.is_valid():
 
-            reading = serializer.save()
+            with transaction.atomic():
+
+                reading = serializer.save()
+
+                Sensor.objects.filter(
+                    pk=reading.sensor_id
+                ).update(
+                    last_reading_at=timezone.now()
+                )
 
             return Response(
                 {
@@ -593,7 +681,7 @@ class SensorReadingDetailView(APIView):
 
         reading = self.get_object(pk)
 
-        if not reading:
+        if reading is None:
             return Response(
                 {
                     "success": False,
