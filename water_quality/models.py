@@ -9,21 +9,9 @@ from sensors.models import Sensor
 
 class WaterQualityParameter(models.Model):
 
-    name = models.CharField(
-        max_length=100,
-        unique=True,
-    )
-
-    code = models.CharField(
-        max_length=50,
-        unique=True,
-    )
-
-    unit = models.CharField(
-        max_length=30,
-        blank=True,
-        null=True,
-    )
+    name = models.CharField(max_length=100, unique=True,)
+    code = models.CharField(max_length=50, unique=True,)
+    unit = models.CharField(max_length=30, blank=True, null=True,)
 
     description = models.TextField(
         blank=True,

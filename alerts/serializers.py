@@ -38,13 +38,28 @@ class AlertTypeSerializer(serializers.ModelSerializer):
 #                         ALERT
 # ==========================================================
 
+
 class AlertSerializer(serializers.ModelSerializer):
 
-    stage_name = serializers.CharField(source="stage.name", read_only=True)
-    equipment_name = serializers.CharField(source="equipment.name", read_only=True)
-    sensor_name = serializers.CharField(source="sensor.name", read_only=True)
-    parameter_name = serializers.CharField(source="parameter.name", read_only=True)
-    alert_type_name = serializers.CharField(source="alert_type.name", read_only=True)
+    stage_name = serializers.CharField(
+        source="stage.name",
+        read_only=True,
+    )
+
+    equipment_name = serializers.CharField(
+        source="equipment.name",
+        read_only=True,
+    )
+
+    parameter_name = serializers.CharField(
+        source="parameter.name",
+        read_only=True,
+    )
+
+    alert_type_name = serializers.CharField(
+        source="alert_type.name",
+        read_only=True,
+    )
 
     class Meta:
         model = Alert
@@ -55,8 +70,6 @@ class AlertSerializer(serializers.ModelSerializer):
             "stage_name",
             "equipment",
             "equipment_name",
-            "sensor",
-            "sensor_name",
             "parameter",
             "parameter_name",
             "alert_type",
@@ -79,7 +92,6 @@ class AlertSerializer(serializers.ModelSerializer):
             "id",
             "stage_name",
             "equipment_name",
-            "sensor_name",
             "parameter_name",
             "alert_type_name",
             "created_at",
@@ -88,8 +100,15 @@ class AlertSerializer(serializers.ModelSerializer):
 
     def validate(self, data):
 
-        current_value = data.get("current_value", getattr(self.instance, "current_value", None))
-        limit_value = data.get("limit_value", getattr(self.instance, "limit_value", None))
+        current_value = data.get(
+            "current_value",
+            getattr(self.instance, "current_value", None),
+        )
+
+        limit_value = data.get(
+            "limit_value",
+            getattr(self.instance, "limit_value", None),
+        )
 
         if current_value is not None and limit_value is not None:
 
@@ -101,7 +120,8 @@ class AlertSerializer(serializers.ModelSerializer):
 
                 raise serializers.ValidationError(
                     {
-                        "value": "Current value and limit value must be valid numbers."
+                        "current_value": "Current value must be a valid number.",
+                        "limit_value": "Limit value must be a valid number.",
                     }
                 )
 

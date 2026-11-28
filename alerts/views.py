@@ -226,7 +226,6 @@ class AlertListCreateView(APIView):
             Alert.objects.select_related(
                 "stage",
                 "equipment",
-                "sensor",
                 "parameter",
                 "alert_type",
             )

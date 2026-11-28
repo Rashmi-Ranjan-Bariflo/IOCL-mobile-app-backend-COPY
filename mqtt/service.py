@@ -794,6 +794,18 @@ class MQTTService:
                 "message": "Controller rejected an equipment command.",
                 "default_severity": "WARNING",
             },
+            "CYCLE_ABORTED": {
+                "alert_code": "CYCLE_ABORTED",
+                "title": "Treatment Cycle Aborted",
+                "message": "Treatment cycle was aborted because no water flow was detected.",
+                "default_severity": "CRITICAL",
+            },
+            "WIRELESS_HANDOFF_BLOCKED": {
+                "alert_code": "WIRELESS_HANDOFF_BLOCKED",
+                "title": "Wireless Handoff Blocked",
+                "message": "Wireless handoff blocked because the previous treatment cycle is unresolved.",
+                "default_severity": "CRITICAL",
+            },
         }
 
         if event not in supported_events:
