@@ -43,10 +43,7 @@ start_web() {
   docker run -d --name $WEB --restart unless-stopped \
     --network $NETWORK -p 127.0.0.1:8000:8000 \
     --env-file .env "$1" \
-    python -m gunicorn --bind 0.0.0.0:8000 --workers 4 --threads 2 \
-      --worker-class gthread --worker-tmp-dir /dev/shm --timeout 120 \
-      --access-logfile - --error-logfile - \
-      iocl_backend.wsgi:application
+    sh -c 'python manage.py collectstatic --noinput && exec python -m gunicorn --bind 0.0.0.0:8000 --workers 4 --threads 2 --worker-class gthread --worker-tmp-dir /dev/shm --timeout 120 --access-logfile - --error-logfile - iocl_backend.wsgi:application'
 }
 
 start_worker() {
