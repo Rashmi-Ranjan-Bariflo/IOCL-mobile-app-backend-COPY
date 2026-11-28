@@ -14,3 +14,4 @@ shell==1.0.1
 sqlparse==0.6.0
 redis==8.1.0
 shell==1.0.1
+whitenoise>=6.9,<7
