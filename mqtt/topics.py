@@ -5,7 +5,7 @@ DEVICE_STATUS = "aquapod/test/+/status"
 
 # Dynamic controller subscriptions
 WAST_WATER_ACK = "aquapod/test/+/ack"
-WAST_WATER_STATUS = "aquapod/test/+/status"
+# WAST_WATER_STATUS = "aquapod/test/+/status"
 WAST_WATER_ALERT = "aquapod/test/+/alert"
 WAST_WATER_POWER = "aquapod/test/Controller001/power"
 WAST_WATER_HEARTBEAT = "aquapod/test/+/heartbeat"

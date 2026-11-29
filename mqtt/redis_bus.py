@@ -1,10 +1,8 @@
-
 import json
 import logging
 import redis
 
 from django.conf import settings
-
 
 logger = logging.getLogger(__name__)
 
@@ -40,14 +38,10 @@ class RedisBus:
         self.client.close()
 
 
-# One shared RedisBus instance per Python process.
 redis_bus = RedisBus()
 
 
 def publish_mqtt_command(topic, payload, qos=1):
-    """
-    Send an MQTT command to the running MQTT worker through Redis.
-    """
 
     if not isinstance(topic, str) or not topic.strip():
         raise ValueError("A valid MQTT topic is required.")

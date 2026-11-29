@@ -738,7 +738,7 @@ class MQTTService:
     # ------------------------------------------------------------------
     # ALERT Handler
     # ------------------------------------------------------------------
-
+    
     def handle_alert_message(self, topic, payload, controller_id):
 
         try:
@@ -806,6 +806,12 @@ class MQTTService:
                 "message": "Wireless handoff blocked because the previous treatment cycle is unresolved.",
                 "default_severity": "CRITICAL",
             },
+            "FLOW_CHECK_FAILED": {
+                "alert_code": "FLOW_CHECK_FAILED",
+                "title": "Flow Check Failed",
+                "message": "No valid water flow was detected during the flow-check operation.",
+                "default_severity": "CRITICAL",
+            },
         }
 
         if event not in supported_events:
@@ -850,6 +856,12 @@ class MQTTService:
         if event == "COMMAND_REJECTED" and reason:
             remarks = (
                 f"Controller {controller_id} rejected the requested command. "
+                f"Reason: {reason.replace('_', ' ').title()}."
+            )
+
+        elif event == "FLOW_CHECK_FAILED" and reason:
+            remarks = (
+                f"Controller {controller_id} failed the water flow check. "
                 f"Reason: {reason.replace('_', ' ').title()}."
             )
 
@@ -899,6 +911,7 @@ class MQTTService:
                 event,
                 controller_id,
             )
+
 
     # ------------------------------------------------------------------
     #                               Main message router
