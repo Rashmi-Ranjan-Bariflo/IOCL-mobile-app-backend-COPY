@@ -6,6 +6,7 @@ from .models import (
     WarehouseStock,
     WarehouseStockMovement,
 )
+from decimal import Decimal
 
 
 class WarehouseSerializer(serializers.ModelSerializer):
@@ -53,8 +54,12 @@ class WarehouseZoneSerializer(serializers.ModelSerializer):
 
 class WarehouseItemSerializer(serializers.ModelSerializer):
     unit_display = serializers.CharField(source="get_unit_display", read_only=True)
-    equipment_name = serializers.CharField(source="equipment.name", read_only=True, default=None)
-    equipment_code = serializers.CharField(source="equipment.code", read_only=True, default=None)
+    equipment_name = serializers.CharField(
+        source="equipment.name", read_only=True, default=None
+    )
+    equipment_code = serializers.CharField(
+        source="equipment.code", read_only=True, default=None
+    )
 
     class Meta:
         model = WarehouseItem
@@ -82,7 +87,9 @@ class WarehouseStockSerializer(serializers.ModelSerializer):
     item_unit = serializers.CharField(source="item.unit", read_only=True)
     warehouse_name = serializers.CharField(source="warehouse.name", read_only=True)
     warehouse_code = serializers.CharField(source="warehouse.code", read_only=True)
-    warehouse_type = serializers.CharField(source="warehouse.warehouse_type", read_only=True)
+    warehouse_type = serializers.CharField(
+        source="warehouse.warehouse_type", read_only=True
+    )
     zone_name = serializers.CharField(source="zone.name", read_only=True, default=None)
     available_quantity = serializers.DecimalField(
         max_digits=12, decimal_places=2, read_only=True
@@ -108,7 +115,13 @@ class WarehouseStockSerializer(serializers.ModelSerializer):
             "created_at",
             "updated_at",
         ]
-        read_only_fields = ["id", "quantity", "reserved_quantity", "created_at", "updated_at"]
+        read_only_fields = [
+            "id",
+            "quantity",
+            "reserved_quantity",
+            "created_at",
+            "updated_at",
+        ]
 
 
 class WarehouseStockMovementSerializer(serializers.ModelSerializer):
@@ -169,27 +182,36 @@ class WarehouseStockMovementSerializer(serializers.ModelSerializer):
         read_only_fields = ["id", "created_at", "updated_at"]
 
 
-
 class WarehouseStockInSerializer(serializers.Serializer):
     item = serializers.PrimaryKeyRelatedField(queryset=WarehouseItem.objects.all())
     to_warehouse = serializers.PrimaryKeyRelatedField(queryset=Warehouse.objects.all())
-    quantity = serializers.DecimalField(max_digits=12, decimal_places=2, min_value=0.01)
+    quantity = serializers.DecimalField(
+        max_digits=12, decimal_places=2, min_value=Decimal("0.01")
+    )
     zone = serializers.PrimaryKeyRelatedField(
         queryset=WarehouseZone.objects.all(), required=False, allow_null=True
     )
-    reference_number = serializers.CharField(required=False, allow_blank=True, allow_null=True)
+    reference_number = serializers.CharField(
+        required=False, allow_blank=True, allow_null=True
+    )
     remarks = serializers.CharField(required=False, allow_blank=True, allow_null=True)
     transaction_date = serializers.DateTimeField(required=False)
 
 
 class WarehouseDeploySerializer(serializers.Serializer):
     item = serializers.PrimaryKeyRelatedField(queryset=WarehouseItem.objects.all())
-    from_warehouse = serializers.PrimaryKeyRelatedField(queryset=Warehouse.objects.all())
+    from_warehouse = serializers.PrimaryKeyRelatedField(
+        queryset=Warehouse.objects.all()
+    )
     to_warehouse = serializers.PrimaryKeyRelatedField(queryset=Warehouse.objects.all())
-    quantity = serializers.DecimalField(max_digits=12, decimal_places=2, min_value=0.01)
+    quantity = serializers.DecimalField(
+        max_digits=12, decimal_places=2, min_value=Decimal("0.01")
+    )
     equipment = serializers.IntegerField(required=False, allow_null=True)
     treatment_stage = serializers.IntegerField(required=False, allow_null=True)
-    reference_number = serializers.CharField(required=False, allow_blank=True, allow_null=True)
+    reference_number = serializers.CharField(
+        required=False, allow_blank=True, allow_null=True
+    )
     remarks = serializers.CharField(required=False, allow_blank=True, allow_null=True)
     transaction_date = serializers.DateTimeField(required=False)
 
@@ -202,25 +224,35 @@ class WarehouseDeploySerializer(serializers.Serializer):
             try:
                 attrs["equipment"] = Equipment.objects.get(pk=equipment_id)
             except Equipment.DoesNotExist:
-                raise serializers.ValidationError({"equipment": "Invalid equipment id."})
+                raise serializers.ValidationError(
+                    {"equipment": "Invalid equipment id."}
+                )
 
         stage_id = attrs.get("treatment_stage")
         if stage_id is not None:
             try:
                 attrs["treatment_stage"] = TreatmentStage.objects.get(pk=stage_id)
             except TreatmentStage.DoesNotExist:
-                raise serializers.ValidationError({"treatment_stage": "Invalid treatment stage id."})
+                raise serializers.ValidationError(
+                    {"treatment_stage": "Invalid treatment stage id."}
+                )
 
         return attrs
 
 
 class WarehouseReturnSerializer(serializers.Serializer):
     item = serializers.PrimaryKeyRelatedField(queryset=WarehouseItem.objects.all())
-    from_warehouse = serializers.PrimaryKeyRelatedField(queryset=Warehouse.objects.all())
+    from_warehouse = serializers.PrimaryKeyRelatedField(
+        queryset=Warehouse.objects.all()
+    )
     to_warehouse = serializers.PrimaryKeyRelatedField(queryset=Warehouse.objects.all())
-    quantity = serializers.DecimalField(max_digits=12, decimal_places=2, min_value=0.01)
+    quantity = serializers.DecimalField(
+        max_digits=12, decimal_places=2, min_value=Decimal("0.01")
+    )
     equipment = serializers.IntegerField(required=False, allow_null=True)
-    reference_number = serializers.CharField(required=False, allow_blank=True, allow_null=True)
+    reference_number = serializers.CharField(
+        required=False, allow_blank=True, allow_null=True
+    )
     remarks = serializers.CharField(required=False, allow_blank=True, allow_null=True)
     transaction_date = serializers.DateTimeField(required=False)
 
@@ -232,15 +264,23 @@ class WarehouseReturnSerializer(serializers.Serializer):
             try:
                 attrs["equipment"] = Equipment.objects.get(pk=equipment_id)
             except Equipment.DoesNotExist:
-                raise serializers.ValidationError({"equipment": "Invalid equipment id."})
+                raise serializers.ValidationError(
+                    {"equipment": "Invalid equipment id."}
+                )
         return attrs
 
 
 class WarehouseStockOutSerializer(serializers.Serializer):
     item = serializers.PrimaryKeyRelatedField(queryset=WarehouseItem.objects.all())
-    from_warehouse = serializers.PrimaryKeyRelatedField(queryset=Warehouse.objects.all())
-    quantity = serializers.DecimalField(max_digits=12, decimal_places=2, min_value=0.01)
-    reference_number = serializers.CharField(required=False, allow_blank=True, allow_null=True)
+    from_warehouse = serializers.PrimaryKeyRelatedField(
+        queryset=Warehouse.objects.all()
+    )
+    quantity = serializers.DecimalField(
+        max_digits=12, decimal_places=2, min_value=Decimal("0.01")
+    )
+    reference_number = serializers.CharField(
+        required=False, allow_blank=True, allow_null=True
+    )
     remarks = serializers.CharField(required=False, allow_blank=True, allow_null=True)
     transaction_date = serializers.DateTimeField(required=False)
 

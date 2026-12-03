@@ -134,7 +134,7 @@ class EquipmentSerializer(serializers.ModelSerializer):
 # =====================================================================================
 
 from rest_framework import serializers
-from .models import Equipment, EquipmentType, EquipmentManualLog
+from .models import Equipment, EquipmentType, EquipmentManualExecution
 
 
 class EquipmentTypeSerializer(serializers.ModelSerializer):
@@ -181,14 +181,14 @@ class EquipmentOnOffSerializer(serializers.Serializer):
     process_id = serializers.IntegerField(required=False, allow_null=True)
 
 
-class EquipmentManualLogSerializer(serializers.ModelSerializer):
+class EquipmentManualExecutionSerializer(serializers.ModelSerializer):
     equipment_name = serializers.CharField(source="equipment.name", read_only=True)
     equipment_code = serializers.CharField(source="equipment.code", read_only=True)
     stage_name = serializers.CharField(source="stage.name", read_only=True)
     performed_by_name = serializers.CharField(source="performed_by.username", read_only=True)
 
     class Meta:
-        model = EquipmentManualLog
+        model = EquipmentManualExecution
         fields = [
             "id",
             "equipment",

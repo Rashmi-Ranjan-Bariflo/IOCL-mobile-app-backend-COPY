@@ -28,7 +28,7 @@ from treatment_process.models import (
 
 from .models import (
     Equipment,
-    EquipmentManualLog,
+    EquipmentManualExecution,
     EquipmentType,
 )
 
@@ -517,7 +517,7 @@ class ValveOnView(APIView):
         )
         if config.current_state == "ON":
             open_log = (
-                EquipmentManualLog.objects.filter(
+                EquipmentManualExecution.objects.filter(
                     equipment=equipment,
                     stage=stage,
                     action="ON",
@@ -584,54 +584,9 @@ class ValveOnView(APIView):
                 status=status.HTTP_503_SERVICE_UNAVAILABLE,
             )
 
-        # now = timezone.now()
-        # with transaction.atomic():
-        #     log = EquipmentManualLog.objects.create(
-        #         equipment=equipment,
-        #         stage=stage,
-        #         action="ON",
-        #         started_at=now,
-        #         performed_by=request.user,
-        #     )
-        #     config.current_state = "ON"
-        #     config.save(
-        #         update_fields=[
-        #             "current_state",
-        #             "updated_at",
-        #         ]
-        #     )
-        # return Response(
-        #     {
-        #         "success": True,
-        #         "message": "Valve turned ON successfully.",
-        #         "data": {
-        #             "config_id": config.id,
-        #             "log_id": log.id,
-        #             "equipment": {
-        #                 "id": equipment.id,
-        #                 "name": equipment.name,
-        #                 "code": equipment.code,
-        #                 "equipment_type": equipment.equipment_type.name,
-        #             },
-        #             "action": "ON",
-        #             "current_state": config.current_state,
-        #             "status": config.status,
-        #             "started_at": log.started_at,
-        #             "ended_at": log.ended_at,
-        #             "duration_seconds": log.duration_seconds,
-        #             "stage": {
-        #                 "id": stage.id,
-        #                 "name": stage.name,
-        #             },
-        #             "performed_by": request.user.id,
-        #         },
-        #     },
-        #     status=status.HTTP_201_CREATED,
-        # )
-
         now = timezone.now()
         with transaction.atomic():
-            log = EquipmentManualLog.objects.create(
+            log = EquipmentManualExecution.objects.create(
                 equipment=equipment,
                 stage=stage,
                 action="ON",
@@ -792,7 +747,7 @@ class ValveOffView(APIView):
         # ---------------------------------
 
         open_log = (
-            EquipmentManualLog.objects.filter(
+            EquipmentManualExecution.objects.filter(
                 equipment=equipment,
                 stage=stage,
                 action="ON",
@@ -856,8 +811,10 @@ class ValveOffView(APIView):
         )
 
         with transaction.atomic():
+
             open_log.ended_at = now
             open_log.duration_seconds = duration
+
             open_log.save(
                 update_fields=[
                     "ended_at",
@@ -865,17 +822,8 @@ class ValveOffView(APIView):
                 ]
             )
 
-            off_log = EquipmentManualLog.objects.create(
-                equipment=equipment,
-                stage=stage,
-                action="OFF",
-                started_at=now,
-                ended_at=now,
-                duration_seconds=duration,
-                performed_by=request.user,
-            )
-
             config.current_state = "OFF"
+
             config.save(
                 update_fields=[
                     "current_state",
@@ -889,8 +837,7 @@ class ValveOffView(APIView):
                 "message": "Valve OFF command sent successfully.",
                 "data": {
                     "config_id": config.id,
-                    "log_id": off_log.id,
-                    "previous_on_log_id": open_log.id,
+                    "log_id": open_log.id,
                     "equipment": {
                         "id": equipment.id,
                         "name": equipment.name,
@@ -901,8 +848,8 @@ class ValveOffView(APIView):
                     "current_state": config.current_state,
                     "status": config.status,
                     "started_at": open_log.started_at,
-                    "ended_at": off_log.ended_at,
-                    "duration_seconds": duration,
+                    "started_at": open_log.started_at,
+                    "ended_at": open_log.ended_at,
                     "stage": {
                         "id": stage.id,
                         "name": stage.name,
@@ -973,7 +920,7 @@ class MotorOnView(APIView):
 
         if config.current_state == "ON":
             open_log = (
-                EquipmentManualLog.objects.filter(
+                EquipmentManualExecution.objects.filter(
                     equipment=equipment,
                     stage=stage,
                     action="ON",
@@ -1075,7 +1022,7 @@ class MotorOnView(APIView):
         now = timezone.now()
 
         with transaction.atomic():
-            log = EquipmentManualLog.objects.create(
+            log = EquipmentManualExecution.objects.create(
                 equipment=equipment,
                 stage=stage,
                 action="ON",
@@ -1208,7 +1155,7 @@ class MotorOffView(APIView):
             )
 
         open_log = (
-            EquipmentManualLog.objects.filter(
+            EquipmentManualExecution.objects.filter(
                 equipment=equipment,
                 stage=stage,
                 action="ON",
@@ -1272,8 +1219,10 @@ class MotorOffView(APIView):
         )
 
         with transaction.atomic():
+
             open_log.ended_at = now
             open_log.duration_seconds = duration
+
             open_log.save(
                 update_fields=[
                     "ended_at",
@@ -1281,17 +1230,8 @@ class MotorOffView(APIView):
                 ]
             )
 
-            off_log = EquipmentManualLog.objects.create(
-                equipment=equipment,
-                stage=stage,
-                action="OFF",
-                started_at=now,
-                ended_at=now,
-                duration_seconds=duration,
-                performed_by=request.user,
-            )
-
             config.current_state = "OFF"
+
             config.save(
                 update_fields=[
                     "current_state",
@@ -1305,8 +1245,7 @@ class MotorOffView(APIView):
                 "message": "Motor OFF command sent successfully.",
                 "data": {
                     "config_id": config.id,
-                    "log_id": off_log.id,
-                    "previous_on_log_id": open_log.id,
+                    "log_id": open_log.id,
                     "equipment": {
                         "id": equipment.id,
                         "name": equipment.name,
@@ -1317,7 +1256,7 @@ class MotorOffView(APIView):
                     "current_state": config.current_state,
                     "status": config.status,
                     "started_at": open_log.started_at,
-                    "ended_at": off_log.ended_at,
+                    "ended_at": open_log.ended_at,
                     "duration_seconds": duration,
                     "stage": {
                         "id": stage.id,
@@ -1385,7 +1324,7 @@ class StageSensorListView(APIView):
         )
 
 
-class EquipmentManualLogByEquipmentView(APIView):
+class EquipmentManualExecutionByEquipmentView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request, equipment_id):
@@ -1394,7 +1333,7 @@ class EquipmentManualLogByEquipmentView(APIView):
             id=equipment_id,
         )
         logs = (
-            EquipmentManualLog.objects.select_related(
+            EquipmentManualExecution.objects.select_related(
                 "equipment",
                 "equipment__equipment_type",
                 "stage",
@@ -1414,7 +1353,7 @@ class EquipmentManualLogByEquipmentView(APIView):
             previous_on_log = None
             if log.action == "OFF":
                 previous_on_log = (
-                    EquipmentManualLog.objects.filter(
+                    EquipmentManualExecution.objects.filter(
                         equipment_id=log.equipment_id,
                         stage=log.stage,
                         action="ON",
@@ -1517,7 +1456,7 @@ class MergeManualDurationView(APIView):
 
             # Only completed OFF logs that already have a duration
             latest_log = (
-                EquipmentManualLog.objects.filter(
+                EquipmentManualExecution.objects.filter(
                     stage=stage,
                     equipment=equipment,
                     action="OFF",
@@ -1660,7 +1599,7 @@ class CoagulantDosingMotorOnView(APIView):
 
         if config.current_state == "ON":
             latest_on_log = (
-                EquipmentManualLog.objects.filter(
+                EquipmentManualExecution.objects.filter(
                     equipment=equipment,
                     stage=stage,
                     action="ON",
@@ -1700,7 +1639,7 @@ class CoagulantDosingMotorOnView(APIView):
         now = timezone.now()
 
         with transaction.atomic():
-            log = EquipmentManualLog.objects.create(
+            log = EquipmentManualExecution.objects.create(
                 equipment=equipment,
                 stage=stage,
                 action="ON",
@@ -1820,7 +1759,7 @@ class CoagulantDosingMotorOffView(APIView):
             )
 
         open_log = (
-            EquipmentManualLog.objects.filter(
+            EquipmentManualExecution.objects.filter(
                 equipment=equipment,
                 stage=stage,
                 action="ON",
@@ -1855,7 +1794,7 @@ class CoagulantDosingMotorOffView(APIView):
                 ]
             )
 
-            off_log = EquipmentManualLog.objects.create(
+            off_log = EquipmentManualExecution.objects.create(
                 equipment=equipment,
                 stage=stage,
                 action="OFF",
@@ -1954,7 +1893,7 @@ class CoagulantDosingMotorAutoOnView(APIView):
 
         if config.current_state == "ON":
             open_log = (
-                EquipmentManualLog.objects.filter(
+                EquipmentManualExecution.objects.filter(
                     equipment=equipment,
                     stage=stage,
                     action="ON",
@@ -1985,7 +1924,7 @@ class CoagulantDosingMotorAutoOnView(APIView):
 
         started_at = timezone.now()
 
-        log = EquipmentManualLog.objects.create(
+        log = EquipmentManualExecution.objects.create(
             equipment=equipment,
             stage=stage,
             action="ON",
@@ -2076,7 +2015,7 @@ class BlowerOnView(APIView):
 
         if config.current_state == "ON":
             latest_on_log = (
-                EquipmentManualLog.objects.filter(
+                EquipmentManualExecution.objects.filter(
                     equipment=equipment,
                     stage=stage,
                     action="ON",
@@ -2116,7 +2055,7 @@ class BlowerOnView(APIView):
         now = timezone.now()
 
         with transaction.atomic():
-            log = EquipmentManualLog.objects.create(
+            log = EquipmentManualExecution.objects.create(
                 equipment=equipment,
                 stage=stage,
                 action="ON",
@@ -2240,7 +2179,7 @@ class BlowerOffView(APIView):
             )
 
         open_log = (
-            EquipmentManualLog.objects.filter(
+            EquipmentManualExecution.objects.filter(
                 equipment=equipment,
                 stage=stage,
                 action="ON",
@@ -2277,7 +2216,7 @@ class BlowerOffView(APIView):
                 ]
             )
 
-            off_log = EquipmentManualLog.objects.create(
+            off_log = EquipmentManualExecution.objects.create(
                 equipment=equipment,
                 stage=stage,
                 action="OFF",
@@ -2446,7 +2385,7 @@ class AssetDetailsListAPIView(APIView):
         )
 
         search = request.query_params.get("search", "").strip()
- 
+
         if search:
             queryset = queryset.filter(
                 models.Q(name__icontains=search)
@@ -2632,7 +2571,7 @@ class AssetDetailsByIdAPIView(APIView):
         }
 
         manual_logs = (
-            EquipmentManualLog.objects.filter(
+            EquipmentManualExecution.objects.filter(
                 equipment=equipment,
                 action="ON",
                 started_at__isnull=False,

@@ -1,5 +1,5 @@
 from django.contrib import admin
-from .models import EquipmentType, Equipment, EquipmentTest, EquipmentManualLog
+from .models import EquipmentType, Equipment, EquipmentTest, EquipmentManualExecution
 
 
 # ==========================================================
@@ -96,8 +96,8 @@ class EquipmentTestAdmin(admin.ModelAdmin):
 # ==========================================================
 #               EQUIPMENT MANUAL LOG ADMIN
 # ==========================================================
-@admin.register(EquipmentManualLog)
-class EquipmentManualLogAdmin(admin.ModelAdmin):
+@admin.register(EquipmentManualExecution)
+class EquipmentManualExecutionAdmin(admin.ModelAdmin):
 
     list_display = (
         "id",

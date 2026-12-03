@@ -5,7 +5,7 @@ from .views import (
     BlowerOnView,
     CoagulantDosingMotorOffView,
     CoagulantDosingMotorOnView,
-    EquipmentManualLogByEquipmentView,
+    EquipmentManualExecutionByEquipmentView,
     EquipmentTypeListCreateView,
     EquipmentTypeDetailView,
     EquipmentListCreateView,
@@ -39,7 +39,7 @@ urlpatterns = [
 
     path("stage/<int:stage_id>/sensors/", StageSensorListView.as_view(),),
 
-    path("manual-logs/<int:equipment_id>/", EquipmentManualLogByEquipmentView.as_view()),
+    path("manual-logs/<int:equipment_id>/", EquipmentManualExecutionByEquipmentView.as_view()),
     # Merge manual duration for all equipment of a stage
     path("stages/<int:stage_id>/merge-duration/", MergeManualDurationView.as_view(),),
 
@@ -48,8 +48,6 @@ urlpatterns = [
 
     path("blower/<int:equipment_id>/on/", BlowerOnView.as_view(),),
     path("blower/<int:equipment_id>/off/", BlowerOffView.as_view(),),
-
-
     # ===================== Web ===========================
     path("assets/category-cards/",AssetCategoryCardsAPIView.as_view(),name="asset-category-cards"),
     path("assets/detail/",AssetDetailsListAPIView.as_view(),name="asset-details-list"),
