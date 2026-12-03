@@ -346,10 +346,10 @@ class StageBatchProcessExecutionSerializer(serializers.ModelSerializer):
 
 
 class StageBatchSerializer(serializers.ModelSerializer):
-    process_executions = StageBatchProcessExecutionSerializer(
-        many=True,
-        read_only=True,
-    )
+    # process_executions = StageBatchProcessExecutionSerializer(
+    #     many=True,
+    #     read_only=True,
+    # )
 
     class Meta:
         model = StageBatch
@@ -359,7 +359,7 @@ class StageBatchSerializer(serializers.ModelSerializer):
             "status",
             "started_at",
             "completed_at",
-            "process_executions",
+            # "process_executions",
         ]
 
 

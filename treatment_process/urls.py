@@ -45,7 +45,7 @@ urlpatterns = [
     path("stages/<int:stage_id>/start/", StageBatchStartView.as_view(), name="stage-batch-start"),
     path("stages/<int:stage_id>/status/", StageBatchStatusView.as_view(), name="stage-batch-status"),
     path("stages/<int:stage_id>/stop/", StageBatchStopView.as_view(), name="stage-batch-stop"),
-    path("stages/<int:stage_id>/process-logs/", StageProcessLogListView.as_view(), name="stage-process-logs"),
+    path("stages/<int:batch_id>/process-logs/", StageProcessLogListView.as_view(), name="stage-process-logs"),
 
     path("stages-with-batches/", TreatmentStageWithBatchesAPIView.as_view(), name="stages-with-batches"),
 ]

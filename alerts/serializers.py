@@ -40,26 +40,11 @@ class AlertTypeSerializer(serializers.ModelSerializer):
 
 
 class AlertSerializer(serializers.ModelSerializer):
-
-    stage_name = serializers.CharField(
-        source="stage.name",
-        read_only=True,
-    )
-
-    equipment_name = serializers.CharField(
-        source="equipment.name",
-        read_only=True,
-    )
-
-    parameter_name = serializers.CharField(
-        source="parameter.name",
-        read_only=True,
-    )
-
-    alert_type_name = serializers.CharField(
-        source="alert_type.name",
-        read_only=True,
-    )
+    stage_name = serializers.CharField(source="stage.name", read_only=True)
+    equipment_name = serializers.CharField(source="equipment.name", read_only=True)
+    # sensor_name = serializers.CharField(source="sensor.name", read_only=True)
+    parameter_name = serializers.CharField(source="parameter.name", read_only=True)
+    alert_type_name = serializers.CharField(source="alert_type.name", read_only=True)
 
     class Meta:
         model = Alert

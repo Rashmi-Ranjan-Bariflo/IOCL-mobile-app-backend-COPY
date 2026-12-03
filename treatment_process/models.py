@@ -461,6 +461,7 @@ class StageBatch(models.Model):
         ("COMPLETED", "Completed"),
         ("FAILED", "Failed"),
         ("STOPPED", "Stopped"),
+        ("REJECTED", "Rejected")
     ]
 
     batch_number = models.CharField(max_length=50, unique=True)

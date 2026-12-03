@@ -1940,6 +1940,112 @@ class TreatmentStageEquipmentListView(APIView):
             )
 
 
+# from rest_framework.views import APIView
+# from rest_framework.permissions import IsAuthenticated
+# from rest_framework.response import Response
+# from rest_framework import status
+
+# from treatment_process.models import (
+#     TreatmentStage,
+#     StageBatchProcessExecution,
+# )
+
+
+# class StageProcessLogListView(APIView):
+#     """
+#     Get the latest 50 process execution logs
+#     for a specific treatment stage.
+#     """
+
+#     permission_classes = [IsAuthenticated]
+
+#     def get(self, request, stage_id):
+
+#         try:
+
+#             # ---------------------------------------------------------
+#             # Validate stage
+#             # ---------------------------------------------------------
+#             stage = TreatmentStage.objects.filter(
+#                 id=stage_id,
+#                 user=request.user,
+#                 is_active=True,
+#             ).first()
+
+#             if not stage:
+#                 return Response(
+#                     {
+#                         "success": False,
+#                         "message": "Treatment stage not found.",
+#                     },
+#                     status=status.HTTP_404_NOT_FOUND,
+#                 )
+
+#             # ---------------------------------------------------------
+#             # Get latest 50 process executions
+#             # belonging to this stage
+#             # ---------------------------------------------------------
+#             process_logs = (
+#                 StageBatchProcessExecution.objects.filter(
+#                     stage_batch__stage=stage,
+#                 )
+#                 .select_related(
+#                     "stage_batch",
+#                     "process",
+#                 )
+#                 .order_by("-created_at")[:2]
+#             )
+
+#             data = []
+
+#             for log in process_logs:
+
+#                 data.append(
+#                     {
+#                         "id": log.id,
+#                         "batch_id": log.stage_batch.id,
+#                         "batch_number": (log.stage_batch.batch_number),
+#                         "process_id": log.process.id,
+#                         "process_name": log.process.name,
+#                         "sequence": log.process.sequence,
+#                         "status": log.status,
+#                         "started_at": log.started_at,
+#                         "completed_at": log.completed_at,
+#                         "actual_duration_seconds": (log.actual_duration_seconds),
+#                         "remarks": log.remarks,
+#                     }
+#                 )
+
+#             return Response(
+#                 {
+#                     "success": True,
+#                     "message": ("Stage process logs " "retrieved successfully."),
+#                     "count": len(data),
+#                     "data": data,
+#                 },
+#                 status=status.HTTP_200_OK,
+#             )
+
+#         except Exception as e:
+
+#             return Response(
+#                 {
+#                     "success": False,
+#                     "message": ("Failed to retrieve " "stage process logs."),
+#                     "error": str(e),
+#                 },
+#                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+#             )
+
+
+
+
+
+
+import logging
+
+from collections import defaultdict, deque
+
 from rest_framework.views import APIView
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
@@ -1947,95 +2053,222 @@ from rest_framework import status
 
 from treatment_process.models import (
     TreatmentStage,
-    StageBatchProcessExecution,
+    StageBatchEventLog,
+    StageBatchEquipmentExecution,
 )
+
+logger = logging.getLogger(__name__)
+
 
 
 class StageProcessLogListView(APIView):
     """
-    Get the latest 50 process execution logs
-    for a specific treatment stage.
+    Retrieve the latest 50 event logs for a specific batch.
+
+    Includes:
+    - All batch-related events
+    - Events without equipment
+    - Equipment details
+    - Equipment execution duration on matching completion events
     """
 
     permission_classes = [IsAuthenticated]
 
-    def get(self, request, stage_id):
+    @staticmethod
+    def format_duration(seconds):
+        if seconds is None:
+            return None
+
+        seconds = int(seconds)
+
+        hours, remainder = divmod(seconds, 3600)
+        minutes, seconds = divmod(remainder, 60)
+
+        parts = []
+
+        if hours:
+            parts.append(
+                f"{hours} hour{'s' if hours != 1 else ''}"
+            )
+
+        if minutes:
+            parts.append(
+                f"{minutes} minute{'s' if minutes != 1 else ''}"
+            )
+
+        if seconds or not parts:
+            parts.append(
+                f"{seconds} second{'s' if seconds != 1 else ''}"
+            )
+
+        return " ".join(parts)
+
+    def get(self, request, batch_id):
 
         try:
+            # -------------------------------------------------
+            # 1. Validate batch
+            # -------------------------------------------------
+            batch = StageBatch.objects.filter(
+                id=batch_id,
+                stage__user=request.user,
+                stage__is_active=True,
+            ).select_related("stage").first()
 
-            # ---------------------------------------------------------
-            # Validate stage
-            # ---------------------------------------------------------
-            stage = TreatmentStage.objects.filter(
-                id=stage_id,
-                user=request.user,
-                is_active=True,
-            ).first()
-
-            if not stage:
+            if not batch:
                 return Response(
                     {
                         "success": False,
-                        "message": "Treatment stage not found.",
+                        "message": "Batch not found.",
                     },
                     status=status.HTTP_404_NOT_FOUND,
                 )
 
-            # ---------------------------------------------------------
-            # Get latest 50 process executions
-            # belonging to this stage
-            # ---------------------------------------------------------
-            process_logs = (
-                StageBatchProcessExecution.objects.filter(
-                    stage_batch__stage=stage,
+            # -------------------------------------------------
+            # 2. Retrieve latest 50 event logs for this batch
+            # -------------------------------------------------
+            latest_logs = list(
+                StageBatchEventLog.objects.filter(
+                    stage_batch=batch,
                 )
                 .select_related(
                     "stage_batch",
-                    "process",
+                    "equipment",
                 )
-                .order_by("-created_at")[:2]
+                .order_by("-received_at", "-id")[:50]
             )
 
+            # Return selected records in chronological order
+            latest_logs.reverse()
+
+            # -------------------------------------------------
+            # 3. Retrieve completed equipment executions
+            # -------------------------------------------------
+            executions = (
+                StageBatchEquipmentExecution.objects.filter(
+                    stage_batch=batch,
+                    status="COMPLETED",
+                    completed_at__isnull=False,
+                    end_event__isnull=False,
+                )
+                .select_related("equipment")
+                .order_by("completed_at", "id")
+            )
+
+            # -------------------------------------------------
+            # 4. Build execution lookup
+            # -------------------------------------------------
+            execution_lookup = defaultdict(deque)
+
+            for execution in executions:
+
+                key = (
+                    execution.stage_batch_id,
+                    execution.equipment_id,
+                    execution.end_event,
+                    execution.completed_at,
+                )
+
+                execution_lookup[key].append(execution)
+
+            # -------------------------------------------------
+            # 5. Build event response
+            # -------------------------------------------------
             data = []
 
-            for log in process_logs:
+            for index, log in enumerate(latest_logs, start=1):
+
+                duration_seconds = None
+                duration_display = None
+                execution_id = None
+
+                # Match duration only with equipment completion events
+                if log.stage_batch_id and log.equipment_id and log.event:
+
+                    key = (
+                        log.stage_batch_id,
+                        log.equipment_id,
+                        log.event,
+                        log.received_at,
+                    )
+
+                    matching_executions = execution_lookup.get(key)
+
+                    if matching_executions:
+
+                        execution = matching_executions.popleft()
+
+                        execution_id = execution.id
+                        duration_seconds = execution.duration_seconds
+
+                        duration_display = self.format_duration(
+                            duration_seconds
+                        )
 
                 data.append(
                     {
                         "id": log.id,
-                        "batch_id": log.stage_batch.id,
-                        "batch_number": (log.stage_batch.batch_number),
-                        "process_id": log.process.id,
-                        "process_name": log.process.name,
-                        "sequence": log.process.sequence,
-                        "status": log.status,
-                        "started_at": log.started_at,
-                        "completed_at": log.completed_at,
-                        "actual_duration_seconds": (log.actual_duration_seconds),
-                        "remarks": log.remarks,
+                        "sequence": index,
+
+                        "batch_id": log.stage_batch_id,
+                        "batch_number": (
+                            log.stage_batch.batch_number
+                            if log.stage_batch else None
+                        ),
+
+                        "message_type": log.message_type,
+                        "event": log.event,
+                        "state": log.state,
+                        "reason": log.reason,
+
+                        "equipment": log.equipment_id,
+                        "equipment_name": (
+                            log.equipment.name
+                            if log.equipment else None
+                        ),
+
+                        "controller_id": log.controller_id,
+                        "device_id": log.device_id,
+
+                        "device_date": log.device_date,
+                        "device_time": log.device_time,
+
+                        "duration_seconds": duration_seconds,
+                        "duration_display": duration_display,
+                        "execution_id": execution_id,
+
+                        "received_at": log.received_at,
                     }
                 )
 
+            # -------------------------------------------------
+            # 6. Return response
+            # -------------------------------------------------
             return Response(
                 {
                     "success": True,
-                    "message": ("Stage process logs " "retrieved successfully."),
+                    "message": "Stage process logs retrieved successfully.",
                     "count": len(data),
                     "data": data,
                 },
                 status=status.HTTP_200_OK,
             )
 
-        except Exception as e:
+        except Exception:
+            logger.exception(
+                "Failed to retrieve batch process logs | Batch ID: %s",
+                batch_id,
+            )
 
             return Response(
                 {
                     "success": False,
-                    "message": ("Failed to retrieve " "stage process logs."),
-                    "error": str(e),
+                    "message": "Failed to retrieve batch process logs.",
                 },
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
+
+
 
 
 # class StageBatchStartView(APIView):
@@ -2424,7 +2657,7 @@ class StageBatchStartView(APIView):
                 # 6. PREVENT DUPLICATE ACTIVE EXECUTION
                 active_batch = StageBatch.objects.filter(
                     stage=stage,
-                    status__in=["PENDING", "RUNNING"],
+                    status__in=["SENT","PENDING", "RUNNING"],
                 ).first()
 
                 if active_batch:
@@ -3127,43 +3360,43 @@ class StageBatchStatusView(APIView):
             # print("EQUIPMENT DATA TYPE:", type(equipment_data))
 
             # GET EQUIPMENT EXECUTIONS
-            equipment_executions = (
-                StageBatchEquipmentExecution.objects.filter(
-                    stage_batch=stage_batch,
-                )
-                .select_related(
-                    "equipment",
-                    "equipment__equipment_type",
-                )
-                .order_by("started_at")
-            )
+            # equipment_executions = (
+            #     StageBatchEquipmentExecution.objects.filter(
+            #         stage_batch=stage_batch,
+            #     )
+            #     .select_related(
+            #         "equipment",
+            #         "equipment__equipment_type",
+            #     )
+            #     .order_by("started_at")
+            # )
 
-            executions_data = []
+            # executions_data = []
 
-            for execution in equipment_executions:
+            # for execution in equipment_executions:
 
-                equipment = execution.equipment
+            #     equipment = execution.equipment
 
-                executions_data.append(
-                    {
-                        "execution_id": execution.id,
-                        "equipment_id": equipment.id,
-                        "equipment_name": equipment.name,
-                        "equipment_code": equipment.code,
-                        "equipment_type": (
-                            equipment.equipment_type.name
-                            if equipment.equipment_type else None
-                        ),
-                        "operation_name": execution.operation_name,
-                        "start_event": execution.start_event,
-                        "end_event": execution.end_event,
-                        "status": execution.status,
-                        "started_at": execution.started_at,
-                        "completed_at": execution.completed_at,
-                        "duration_seconds": execution.duration_seconds,
-                        "remarks": execution.remarks,
-                    }
-                )
+            #     executions_data.append(
+            #         {
+            #             "execution_id": execution.id,
+            #             "equipment_id": equipment.id,
+            #             "equipment_name": equipment.name,
+            #             "equipment_code": equipment.code,
+            #             "equipment_type": (
+            #                 equipment.equipment_type.name
+            #                 if equipment.equipment_type else None
+            #             ),
+            #             "operation_name": execution.operation_name,
+            #             "start_event": execution.start_event,
+            #             "end_event": execution.end_event,
+            #             "status": execution.status,
+            #             "started_at": execution.started_at,
+            #             "completed_at": execution.completed_at,
+            #             "duration_seconds": execution.duration_seconds,
+            #             "remarks": execution.remarks,
+            #         }
+            #     )
 
             # =====================================================
             # GET BATCH EVENT TIMELINE
@@ -3294,70 +3527,70 @@ class StageBatchStatusView(APIView):
 
             # LEGACY PROCESS EXECUTIONS
             # Retained for compatibility with the existing frontend.
-            process_executions = (
-                StageBatchProcessExecution.objects.filter(
-                    stage_batch=stage_batch,
-                )
-                .select_related("process")
-                .prefetch_related(
-                    "equipment_executions__equipment__equipment_type",
-                )
-                .order_by("process__sequence")
-            )
+            # process_executions = (
+            #     StageBatchProcessExecution.objects.filter(
+            #         stage_batch=stage_batch,
+            #     )
+            #     .select_related("process")
+            #     .prefetch_related(
+            #         "equipment_executions__equipment__equipment_type",
+            #     )
+            #     .order_by("process__sequence")
+            # )
 
-            processes_data = []
+            # processes_data = []
 
-            for process_execution in process_executions:
+            # for process_execution in process_executions:
 
-                process_equipment_data = []
+            #     process_equipment_data = []
 
-                for equipment_execution in (
-                    process_execution.equipment_executions.all()
-                ):
+            #     for equipment_execution in (
+            #         process_execution.equipment_executions.all()
+            #     ):
 
-                    equipment = equipment_execution.equipment
-                    config = config_map.get(equipment.id)
+            #         equipment = equipment_execution.equipment
+            #         config = config_map.get(equipment.id)
 
-                    process_equipment_data.append(
-                        {
-                            "id": equipment.id,
-                            "name": equipment.name,
-                            "code": equipment.code,
-                            "equipment_type": (
-                                equipment.equipment_type.name
-                                if equipment.equipment_type else None
-                            ),
-                            "state": equipment_execution.state,
-                            "started_at": equipment_execution.started_at,
-                            "completed_at": equipment_execution.completed_at,
-                            "current_state": (
-                                config.current_state if config else None
-                            ),
-                            "status": (
-                                config.status if config else None
-                            ),
-                            "duration_seconds": (
-                                config.duration_seconds if config else None
-                            ),
-                        }
-                    )
+            #         process_equipment_data.append(
+            #             {
+            #                 "id": equipment.id,
+            #                 "name": equipment.name,
+            #                 "code": equipment.code,
+            #                 "equipment_type": (
+            #                     equipment.equipment_type.name
+            #                     if equipment.equipment_type else None
+            #                 ),
+            #                 "state": equipment_execution.state,
+            #                 "started_at": equipment_execution.started_at,
+            #                 "completed_at": equipment_execution.completed_at,
+            #                 "current_state": (
+            #                     config.current_state if config else None
+            #                 ),
+            #                 "status": (
+            #                     config.status if config else None
+            #                 ),
+            #                 "duration_seconds": (
+            #                     config.duration_seconds if config else None
+            #                 ),
+            #             }
+            #         )
 
-                processes_data.append(
-                    {
-                        "execution_id": process_execution.id,
-                        "process_id": process_execution.process_id,
-                        "process_name": process_execution.process.name,
-                        "sequence": process_execution.process.sequence,
-                        "status": process_execution.status,
-                        "started_at": process_execution.started_at,
-                        "completed_at": process_execution.completed_at,
-                        "actual_duration_seconds": (
-                            process_execution.actual_duration_seconds
-                        ),
-                        "remarks": process_execution.remarks,
-                        "equipment": process_equipment_data,
-                    }
-                )
+            #     processes_data.append(
+            #         {
+            #             "execution_id": process_execution.id,
+            #             "process_id": process_execution.process_id,
+            #             "process_name": process_execution.process.name,
+            #             "sequence": process_execution.process.sequence,
+            #             "status": process_execution.status,
+            #             "started_at": process_execution.started_at,
+            #             "completed_at": process_execution.completed_at,
+            #             "actual_duration_seconds": (
+            #                 process_execution.actual_duration_seconds
+            #             ),
+            #             "remarks": process_execution.remarks,
+            #             "equipment": process_equipment_data,
+            #         }
+            #     )
 
             # print("STAGE ID:", stage.id)
             # print("STAGE EQUIPMENT COUNT:", stage_equipments.count())
@@ -3381,8 +3614,8 @@ class StageBatchStatusView(APIView):
                         "started_at": stage_batch.started_at,
                         "completed_at": stage_batch.completed_at,
                         "equipment": equipment_data,
-                        "processes": processes_data,
-                        "executions": executions_data,
+                        # "processes": processes_data,
+                        # "executions": executions_data,
                         "timeline": timeline_data,
                     },
                 },
@@ -3419,9 +3652,10 @@ class TreatmentStageWithBatchesAPIView(APIView):
 
     def get(self, request):
         stages = TreatmentStage.objects.prefetch_related(
-            "stage_batches__process_executions__process",
-            "stage_batches__process_executions__process__equipments__sensors",
-            "stage_batches__process_executions__process__equipments__equipment_type",
+            "stage_batches"
+            # "stage_batches__process_executions__process",
+            # "stage_batches__process_executions__process__equipments",
+            # "stage_batches__process_executions__process__equipments__equipment_type",
         ).order_by("sequence")
 
         stage_id = request.query_params.get("stage_id")

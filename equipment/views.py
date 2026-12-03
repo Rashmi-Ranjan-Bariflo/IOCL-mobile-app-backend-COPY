@@ -2367,24 +2367,207 @@ class AssetCategoryCardsAPIView(APIView):
         return Response({"categories": result})
 
 
+# class AssetDetailsListAPIView(APIView):
+#     permission_classes = [IsAuthenticated]
+
+#     def get(self, request, *args, **kwargs):
+#         queryset = (
+#             Equipment.objects.filter(
+#                 user=request.user,
+#                 equipment_type__is_active=True,
+#             )
+#             .select_related("equipment_type")
+#             .prefetch_related(
+#                 "stage_configurations",
+#                 "treatment_stages",
+#             )
+#             .order_by("name", "id")
+#         )
+
+#         search = request.query_params.get("search", "").strip()
+ 
+#         if search:
+#             queryset = queryset.filter(
+#                 models.Q(name__icontains=search)
+#                 | models.Q(code__icontains=search)
+#                 | models.Q(equipment_type__name__icontains=search)
+#                 | models.Q(treatment_stages__name__icontains=search)
+#             ).distinct()
+
+#         category_id = request.query_params.get("category")
+
+#         if category_id:
+#             if not category_id.isdigit():
+#                 return Response(
+#                     {"error": "category must be a valid category ID."},
+#                     status=400,
+#                 )
+
+#             queryset = queryset.filter(equipment_type_id=int(category_id))
+
+#         requested_status = request.query_params.get("status", "").strip().upper()
+
+#         valid_statuses = {"ONLINE", "OFFLINE"}
+
+#         if requested_status and requested_status not in valid_statuses:
+#             return Response(
+#                 {"error": "Invalid status. Use ONLINE or OFFLINE."},
+#                 status=400,
+#             )
+
+#         rows = []
+
+#         for equipment in queryset:
+#             configurations = list(equipment.stage_configurations.all())
+#             print(configurations)
+
+#             current_states = [config.current_state for config in configurations]
+
+#             display_status = (
+#                 "ONLINE"
+#                 if any(config.status == "ACTIVE" for config in configurations)
+#                 else "OFFLINE"
+#             )
+
+#             if requested_status and display_status != requested_status:
+#                 continue
+
+#             stages = (
+#                 equipment.treatment_stages.filter(is_active=True)
+#                 .order_by("sequence")
+#                 .values(
+#                     "id",
+#                     "name",
+#                     "stage_type",
+#                     "sequence",
+#                 )
+#             )
+
+#             rows.append(
+#                 {
+#                     "id": equipment.id,
+#                     "name": equipment.name,
+#                     "type": equipment.equipment_type.name,
+#                     "stages": list(stages),
+#                     "current_state": current_states,
+#                     "status": display_status,
+#                 }
+#             )
+
+#         try:
+#             page_number = int(request.query_params.get("page", "1"))
+#             page_size = int(request.query_params.get("page_size", "10"))
+
+#         except (ValueError, TypeError):
+#             return Response(
+#                 {"error": "page and page_size must be integers."},
+#                 status=400,
+#             )
+
+#         if page_number < 1 or page_size < 1 or page_size > 100:
+#             return Response(
+#                 {"error": "page must be >= 1; page_size must be 1-100."},
+#                 status=400,
+#             )
+
+#         paginator = Paginator(rows, page_size)
+
+#         try:
+#             page_obj = paginator.page(page_number)
+
+#         except EmptyPage:
+#             return Response(
+#                 {"error": "Requested page does not exist."},
+#                 status=404,
+#             )
+
+#         results = []
+
+#         start_index = page_obj.start_index()
+
+#         for index, row in enumerate(
+#             page_obj.object_list,
+#             start=start_index,
+#         ):
+#             results.append(
+#                 {
+#                     "s_no": index,
+#                     **row,
+#                 }
+#             )
+
+#         return Response(
+#             {
+#                 "count": paginator.count,
+#                 "page": page_number,
+#                 "page_size": page_size,
+#                 "total_pages": paginator.num_pages,
+#                 "results": results,
+#             },
+#             status=200,
+#         )
+
+
+
+
+from django.db import models
+from django.db.models import Exists, OuterRef, Prefetch
+from django.core.paginator import Paginator, EmptyPage
+
+from rest_framework.views import APIView
+from rest_framework.permissions import IsAuthenticated
+from rest_framework.response import Response
+from rest_framework import status
+
+from .models import Equipment
+from treatment_process.models import TreatmentStage, StageEquipmentConfig
+
+
 class AssetDetailsListAPIView(APIView):
+
     permission_classes = [IsAuthenticated]
 
     def get(self, request, *args, **kwargs):
+
+        # -------------------------------------------------
+        # 1. BASE QUERYSET
+        # -------------------------------------------------
+
+        active_configuration = StageEquipmentConfig.objects.filter(
+            equipment_id=OuterRef("pk"),
+            status="ACTIVE",
+        )
+
         queryset = (
             Equipment.objects.filter(
                 user=request.user,
                 equipment_type__is_active=True,
             )
-            .select_related("equipment_type")
+            .annotate(
+                is_online=Exists(active_configuration)
+            )
+            .select_related(
+                "equipment_type",
+            )
             .prefetch_related(
                 "stage_configurations",
-                "treatment_stages",
+                Prefetch(
+                    "treatment_stages",
+                    queryset=TreatmentStage.objects.filter(
+                        is_active=True
+                    ).order_by("sequence"),
+                ),
             )
             .order_by("name", "id")
         )
 
-        search = request.query_params.get("search", "").strip()
+        # -------------------------------------------------
+        # 2. SEARCH FILTER
+        # -------------------------------------------------
+
+        search = request.query_params.get(
+            "search", ""
+        ).strip()
 
         if search:
             queryset = queryset.filter(
@@ -2394,102 +2577,163 @@ class AssetDetailsListAPIView(APIView):
                 | models.Q(treatment_stages__name__icontains=search)
             ).distinct()
 
+        # -------------------------------------------------
+        # 3. CATEGORY FILTER
+        # -------------------------------------------------
+
         category_id = request.query_params.get("category")
 
         if category_id:
+
             if not category_id.isdigit():
                 return Response(
-                    {"error": "category must be a valid category ID."},
-                    status=400,
+                    {
+                        "error": "category must be a valid category ID."
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
                 )
 
-            queryset = queryset.filter(equipment_type_id=int(category_id))
+            queryset = queryset.filter(
+                equipment_type_id=int(category_id)
+            )
 
-        requested_status = request.query_params.get("status", "").strip().upper()
+        # -------------------------------------------------
+        # 4. STATUS FILTER
+        # -------------------------------------------------
 
-        valid_statuses = {"ONLINE", "OFFLINE"}
+        requested_status = request.query_params.get(
+            "status", ""
+        ).strip().upper()
+
+        valid_statuses = {
+            "ONLINE",
+            "OFFLINE",
+        }
 
         if requested_status and requested_status not in valid_statuses:
             return Response(
-                {"error": "Invalid status. Use ONLINE or OFFLINE."},
-                status=400,
-            )
-
-        rows = []
-
-        for equipment in queryset:
-            configurations = equipment.stage_configurations.all()
-
-            current_states = [config.current_state for config in configurations]
-
-            display_status = "ONLINE" if equipment.is_active else "OFFLINE"
-
-            if requested_status and display_status != requested_status:
-                continue
-
-            stages = (
-                equipment.treatment_stages.filter(is_active=True)
-                .order_by("sequence")
-                .values(
-                    "id",
-                    "name",
-                    "stage_type",
-                    "sequence",
-                )
-            )
-
-            rows.append(
                 {
-                    "id": equipment.id,
-                    "name": equipment.name,
-                    "type": equipment.equipment_type.name,
-                    "stages": list(stages),
-                    "current_state": current_states,
-                    "status": display_status,
-                }
+                    "error": "Invalid status. Use ONLINE or OFFLINE."
+                },
+                status=status.HTTP_400_BAD_REQUEST,
             )
+
+        if requested_status == "ONLINE":
+
+            queryset = queryset.filter(
+                is_online=True
+            )
+
+        elif requested_status == "OFFLINE":
+
+            queryset = queryset.filter(
+                is_online=False
+            )
+
+        # -------------------------------------------------
+        # 5. PAGINATION VALIDATION
+        # -------------------------------------------------
 
         try:
-            page_number = int(request.query_params.get("page", "1"))
-            page_size = int(request.query_params.get("page_size", "10"))
+            page_number = int(
+                request.query_params.get("page", "1")
+            )
+
+            page_size = int(
+                request.query_params.get("page_size", "10")
+            )
 
         except (ValueError, TypeError):
+
             return Response(
-                {"error": "page and page_size must be integers."},
-                status=400,
+                {
+                    "error": "page and page_size must be integers."
+                },
+                status=status.HTTP_400_BAD_REQUEST,
             )
 
         if page_number < 1 or page_size < 1 or page_size > 100:
+
             return Response(
-                {"error": "page must be >= 1; page_size must be 1-100."},
-                status=400,
+                {
+                    "error": "page must be >= 1; page_size must be 1-100."
+                },
+                status=status.HTTP_400_BAD_REQUEST,
             )
 
-        paginator = Paginator(rows, page_size)
+        # -------------------------------------------------
+        # 6. DATABASE-LEVEL PAGINATION
+        # -------------------------------------------------
+
+        paginator = Paginator(
+            queryset,
+            page_size,
+        )
 
         try:
             page_obj = paginator.page(page_number)
 
         except EmptyPage:
+
             return Response(
-                {"error": "Requested page does not exist."},
-                status=404,
+                {
+                    "error": "Requested page does not exist."
+                },
+                status=status.HTTP_404_NOT_FOUND,
             )
+
+        # -------------------------------------------------
+        # 7. BUILD RESPONSE
+        # -------------------------------------------------
 
         results = []
 
-        start_index = page_obj.start_index()
-
-        for index, row in enumerate(
+        for index, equipment in enumerate(
             page_obj.object_list,
-            start=start_index,
+            start=page_obj.start_index(),
         ):
+
+            # Get prefetched configurations
+            configurations = equipment.stage_configurations.all()
+
+            current_states = [
+                config.current_state
+                for config in configurations
+            ]
+
+            # Determine equipment status
+            display_status = (
+                "ONLINE"
+                if equipment.is_online
+                else "OFFLINE"
+            )
+
+            # Get prefetched active treatment stages
+            stages = [
+                {
+                    "id": stage.id,
+                    "name": stage.name,
+                    "stage_type": stage.stage_type,
+                    "sequence": stage.sequence,
+                }
+                for stage in equipment.treatment_stages.all()
+            ]
+
             results.append(
                 {
                     "s_no": index,
-                    **row,
+                    "id": equipment.id,
+                    "name": equipment.name,
+                    "type": equipment.equipment_type.name,
+                    "stages": stages,
+                    "current_state": current_states,
+                    "status": display_status,
                 }
             )
+
+        # -------------------------------------------------
+        # 8. FINAL RESPONSE
+        # -------------------------------------------------
 
         return Response(
             {
@@ -2499,8 +2743,9 @@ class AssetDetailsListAPIView(APIView):
                 "total_pages": paginator.num_pages,
                 "results": results,
             },
-            status=200,
+            status=status.HTTP_200_OK,
         )
+
 
 
 # =========================================================

@@ -30,6 +30,37 @@ from alerts.models import AlertType, Alert
 logger = logging.getLogger(__name__)
 
 
+
+
+import time
+import functools
+
+def measure_execution(func):
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs):
+        start_ns = time.perf_counter_ns()
+
+        try:
+            return func(*args, **kwargs)
+        finally:
+            elapsed_ns = time.perf_counter_ns() - start_ns
+            elapsed_ms = elapsed_ns / 1_000_000
+
+            # logger.info(
+            #     "MQTT PERFORMANCE | Handler: %s | Execution Time: %.3f ms",
+            #     func.__name__,
+            #     elapsed_ms,
+            # )
+            print(
+                f"\nMQTT PERFORMANCE | "
+                f"Handler: {func.__name__} | "
+                f"Execution Time: {elapsed_ms:.3f} ms\n",
+                flush=True,
+            )
+
+    return wrapper
+
+
 class MQTTService:
     """
     Main service that connects to MQTT broker, subscribes to topics,
@@ -81,6 +112,7 @@ class MQTTService:
     # ------------------------------------------------------------------
     # ACK Handler
     # ------------------------------------------------------------------
+    @measure_execution
     def handle_ack_message(self, topic, payload, controller_id):
         """
         Process ACK messages from controller.
@@ -166,6 +198,16 @@ class MQTTService:
                     batch.batch_number,
                 )
 
+            elif event == "COMMAND_REJECTED" and batch.status == "SENT":
+                batch.status = "REJECTED"
+                batch.save(update_fields=["status", "updated_at"])
+
+                logger.info(
+                    "STAGE BATCH UPDATED | Batch: %s | SENT -> PENDING",
+                    batch.batch_number,
+                )
+
+
             logger.info(
                 "ACK STORED | Event Log ID: %s | Batch: %s",
                 event_log.id,
@@ -175,6 +217,7 @@ class MQTTService:
     # ------------------------------------------------------------------
     # STATUS Handler
     # ------------------------------------------------------------------
+    @measure_execution
     def handle_heartbeat_message(self, payload, controller_id):
         """
         Process controller heartbeat and refresh its Redis TTL.
@@ -278,7 +321,8 @@ class MQTTService:
                 "Error processing heartbeat | Controller: %s",
                 controller_id,
             )
-    
+
+    @measure_execution
     def handle_status_message(self, topic, payload, controller_id):
         """
         Process STATUS messages from controller.
@@ -403,6 +447,39 @@ class MQTTService:
                 )
                 return
 
+            # Update overall batch status
+            if event == "CYCLE_COMPLETED":
+                print("++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++")
+
+                if batch.status in ["SENT", "PENDING", "RUNNING"]:
+                    batch.status = "COMPLETED"
+                    batch.completed_at = event_log.received_at
+
+                    if not batch.started_at:
+                        batch.started_at = batch.created_at
+
+                    batch.save(
+                        update_fields=[
+                            "status",
+                            "started_at",
+                            "completed_at",
+                            "updated_at",
+                        ]
+                    )
+                    logger.info("STAGE BATCH COMPLETED | Batch: %s", batch.batch_number)
+
+            elif event in ["CYCLE_ABORTED", "RECOVERY_BLOCKED"]:
+                print("--------------------------------------------------------------------------------------------------")
+                if batch.status in ["PENDING","RUNNING"]:
+                    batch.status = "STOPPED"
+                    batch.completed_at = event_log.received_at
+    
+                    batch.save(
+                        update_fields=["status","completed_at","updated_at"]
+                    )
+                    logger.info("STAGE BATCH ABORTED | Batch: %s", batch.batch_number)
+
+
             # Validate the event against the payload field
             transition = event_mapping.get(event)
             valid_transition = False
@@ -439,7 +516,7 @@ class MQTTService:
                         equipment.code,
                     )
                 else:
-                    received_time = timezone.localtime(event_log.received_at).time()
+                    # received_time = timezone.localtime(event_log.received_at).time()
                     received_time = datetime.strptime(
                         str(data.get("time")),
                         "%H:%M:%S"
@@ -469,6 +546,32 @@ class MQTTService:
                             update_fields=["current_state", "end_time", "updated_at"]
                         )
 
+            
+            # Get exact device timestamp from STATUS payload
+            device_datetime = None
+
+            try:
+                device_datetime = datetime.strptime(
+                    f"{data.get('date')} {data.get('time')}",
+                    "%Y-%m-%d %H:%M:%S"
+                )
+
+                # Convert naive device datetime into timezone-aware datetime
+                if timezone.is_naive(device_datetime):
+                    device_datetime = timezone.make_aware(
+                        device_datetime,
+                        timezone.get_current_timezone()
+                    )
+
+            except (ValueError, TypeError):
+                logger.warning(
+                    "Invalid device timestamp | Event: %s | Date: %s | Time: %s",
+                    event,
+                    data.get("date"),
+                    data.get("time"),
+                )
+
+
             if valid_transition:
                 operation = transition["operation"]
 
@@ -486,7 +589,7 @@ class MQTTService:
                             equipment=equipment,
                             operation_name=operation,
                             start_event=event,
-                            started_at=event_log.received_at,
+                            started_at=device_datetime,
                             status="RUNNING",
                         )
                         logger.info(
@@ -509,7 +612,7 @@ class MQTTService:
                     )
 
                     if execution:
-                        completed_at = event_log.received_at
+                        completed_at = device_datetime
                         execution.end_event = event
                         execution.completed_at = completed_at
                         execution.duration_seconds = max(
@@ -535,7 +638,7 @@ class MQTTService:
 
                         logger.info(
                             "%s EXECUTION COMPLETED | Batch: %s | Equipment: %s | Duration: %s s",
-                            operation,
+                            
                             batch.batch_number,
                             equipment.code,
                             execution.duration_seconds,
@@ -548,28 +651,28 @@ class MQTTService:
                             equipment.code,
                         )
 
-            # Update overall batch status
-            if event == "CYCLE_COMPLETED":
-                print("++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++")
+            # # Update overall batch status
+            # if event == "CYCLE_COMPLETED":
+            #     print("++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++")
 
-                if batch.status in ["SENT", "PENDING", "RUNNING"]:
-                    batch.status = "COMPLETED"
-                    batch.completed_at = event_log.received_at
+            #     if batch.status in ["SENT", "PENDING", "RUNNING"]:
+            #         batch.status = "COMPLETED"
+            #         batch.completed_at = event_log.received_at
 
-                    if not batch.started_at:
-                        batch.started_at = batch.created_at
+            #         if not batch.started_at:
+            #             batch.started_at = batch.created_at
 
-                    batch.save(
-                        update_fields=[
-                            "status",
-                            "started_at",
-                            "completed_at",
-                            "updated_at",
-                        ]
-                    )
-                    logger.info("STAGE BATCH COMPLETED | Batch: %s", batch.batch_number)
+            #         batch.save(
+            #             update_fields=[
+            #                 "status",
+            #                 "started_at",
+            #                 "completed_at",
+            #                 "updated_at",
+            #             ]
+            #         )
+            #         logger.info("STAGE BATCH COMPLETED | Batch: %s", batch.batch_number)
 
-            elif (
+            if (
                 valid_transition
                 and transition["action"] == "START"
                 and batch.status == "PENDING"
@@ -586,10 +689,23 @@ class MQTTService:
                 batch.batch_number,
             )
 
+            # if event == "CYCLE_ABORTED":
+            #     print("--------------------------------------------------------------------------------------------------")
+            #     if batch.status in ["PENDING","RUNNING"]:
+            #         batch.status = "STOPPED"
+            #         batch.completed_at = event_log.received_at
+
+            #         batch.save(
+            #             update_fields=["status","completed_at","updated_at"]
+            #         )
+            #         logger.info("STAGE BATCH ABORTED | Batch: %s", batch.batch_number)
+
+    
+
     # ------------------------------------------------------------------
     # POWER Handler  ←  METHOD
     # ------------------------------------------------------------------
-
+    @measure_execution
     def handle_power_message(self, topic, payload, controller_id):
 
         try:
