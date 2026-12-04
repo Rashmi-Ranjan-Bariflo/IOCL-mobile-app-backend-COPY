@@ -1,8 +1,6 @@
 from django.urls import path
 from .views import (
     AssetDetailsByIdAPIView,
-    BlowerOffView,
-    BlowerOnView,
     CoagulantDosingMotorOffView,
     CoagulantDosingMotorOnView,
     EquipmentManualExecutionByEquipmentView,
@@ -10,6 +8,10 @@ from .views import (
     EquipmentTypeDetailView,
     EquipmentListCreateView,
     EquipmentDetailView,
+    FlowSensorOffView,
+    FlowSensorOnView,
+    LevelSensorOffView,
+    LevelSensorOnView,
     MergeManualDurationView,
     StageSensorListView,
     ValveOnView,
@@ -45,9 +47,12 @@ urlpatterns = [
 
     path("motor/<int:equipment_id>/on/", CoagulantDosingMotorOnView.as_view(),),
     path("motor/<int:equipment_id>/off/", CoagulantDosingMotorOffView.as_view(),),
+     
+    path("flow-sensor/<int:equipment_id>/on/",FlowSensorOnView.as_view(),name="flow-sensor-on",),
+    path("flow-sensor/<int:equipment_id>/off/",FlowSensorOffView.as_view(),name="flow-sensor-off",),
+    path("level-sensor/<int:equipment_id>/on/",LevelSensorOnView.as_view(),name="level-sensor-on",),
+    path("level-sensor/<int:equipment_id>/off/",LevelSensorOffView.as_view(),name="level-sensor-off",),
 
-    path("blower/<int:equipment_id>/on/", BlowerOnView.as_view(),),
-    path("blower/<int:equipment_id>/off/", BlowerOffView.as_view(),),
     # ===================== Web ===========================
     path("assets/category-cards/",AssetCategoryCardsAPIView.as_view(),name="asset-category-cards"),
     path("assets/detail/",AssetDetailsListAPIView.as_view(),name="asset-details-list"),

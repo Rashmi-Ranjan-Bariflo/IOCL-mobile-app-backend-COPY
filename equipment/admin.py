@@ -35,7 +35,7 @@ class EquipmentAdmin(admin.ModelAdmin):
         "name",
         "code",
         "equipment_type",
-        "get_stages",  # ← Added
+        "get_stages",
         "is_active",
         "created_at",
     )

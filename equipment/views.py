@@ -864,10 +864,13 @@ class ValveOffView(APIView):
 # ==========================================================
 #                   MOTOR ON VIEW
 # ==========================================================
+
+
 class MotorOnView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request, equipment_id):
+
         equipment = get_object_or_404(
             Equipment.objects.select_related("equipment_type"),
             id=equipment_id,
@@ -908,19 +911,104 @@ class MotorOnView(APIView):
             id=stage_id,
         )
 
-        config, created = StageEquipmentConfig.objects.get_or_create(
-            equipment=equipment,
-            stage=stage,
-            defaults={
-                "current_state": "OFF",
-                "status": "ACTIVE",
-                "is_active": True,
-            },
-        )
+        with transaction.atomic():
 
-        if config.current_state == "ON":
-            open_log = (
-                EquipmentManualExecution.objects.filter(
+            config, created = StageEquipmentConfig.objects.get_or_create(
+                equipment=equipment,
+                stage=stage,
+                defaults={
+                    "current_state": "OFF",
+                    "status": "ACTIVE",
+                    "is_active": True,
+                },
+            )
+
+            config = StageEquipmentConfig.objects.select_for_update().get(id=config.id)
+
+            if not config.is_active:
+                return Response(
+                    {
+                        "success": False,
+                        "detail": "This equipment configuration is inactive.",
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            if config.current_state == "ON":
+                open_log = (
+                    EquipmentManualExecution.objects.filter(
+                        equipment=equipment,
+                        stage=stage,
+                        action="ON",
+                        ended_at__isnull=True,
+                    )
+                    .order_by("-started_at", "-id")
+                    .first()
+                )
+
+                return Response(
+                    {
+                        "success": False,
+                        "detail": "Motor is already ON.",
+                        "data": {
+                            "config_id": config.id,
+                            "log_id": open_log.id if open_log else None,
+                            "equipment_id": equipment.id,
+                            "equipment_name": equipment.name,
+                            "equipment_code": equipment.code,
+                            "action": "ON",
+                            "current_state": config.current_state,
+                            "stage": {
+                                "id": stage.id,
+                                "name": stage.name,
+                            },
+                        },
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            # ---------------------------------
+            # CHECK ACTIVE VALVE
+            # ---------------------------------
+
+            active_valve = (
+                StageEquipmentConfig.objects.select_for_update()
+                .filter(
+                    stage=stage,
+                    equipment__equipment_type__name__icontains="valve",
+                    current_state="ON",
+                    is_active=True,
+                )
+                .select_related(
+                    "equipment",
+                    "equipment__equipment_type",
+                )
+                .first()
+            )
+
+            if not active_valve:
+                return Response(
+                    {
+                        "success": False,
+                        "detail": (
+                            "Cannot turn Motor ON. "
+                            "No active valve is ON in this stage."
+                        ),
+                        "stage": {
+                            "id": stage.id,
+                            "name": stage.name,
+                        },
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            # ---------------------------------
+            # CHECK EXISTING OPEN EXECUTION
+            # ---------------------------------
+
+            existing_log = (
+                EquipmentManualExecution.objects.select_for_update()
+                .filter(
                     equipment=equipment,
                     stage=stage,
                     action="ON",
@@ -930,98 +1018,63 @@ class MotorOnView(APIView):
                 .first()
             )
 
-            return Response(
-                {
-                    "success": False,
-                    "detail": "Motor is already ON.",
-                    "data": {
-                        "config_id": config.id,
-                        "log_id": open_log.id if open_log else None,
-                        "equipment_id": equipment.id,
-                        "equipment_name": equipment.name,
-                        "equipment_code": equipment.code,
-                        "action": "ON",
-                        "current_state": config.current_state,
-                        "status": config.status,
-                        "stage": {
-                            "id": stage.id,
-                            "name": stage.name,
-                        },
-                    },
-                },
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        # ---------------------------------
-        # CHECK ACTIVE VALVE
-        # ---------------------------------
-
-        valve_configs = StageEquipmentConfig.objects.filter(
-            stage=stage,
-            equipment__equipment_type__name__icontains="valve",
-            is_active=True,
-        ).select_related(
-            "equipment",
-            "equipment__equipment_type",
-        )
-
-        active_valve = valve_configs.filter(current_state="ON").first()
-
-        if not active_valve:
-            return Response(
-                {
-                    "success": False,
-                    "detail": (
-                        "Cannot turn Motor ON. " "Valve of this stage is not ON."
-                    ),
-                    "stage": {
-                        "id": stage.id,
-                        "name": stage.name,
-                    },
-                },
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        # ---------------------------------
-        # MQTT PUMP ON COMMAND THROUGH REDIS
-        # ---------------------------------
-
-        try:
-            subscriber_count = publish_mqtt_command(
-                topic=topics.MQTT_PUMP_SET_TOPIC,
-                payload="ON",
-                qos=1,
-            )
-
-            if subscriber_count == 0:
+            if existing_log:
                 return Response(
                     {
                         "success": False,
                         "detail": (
-                            "MQTT worker is not available " "to receive commands."
+                            "An unfinished manual execution record "
+                            "already exists for this motor."
+                        ),
+                        "data": {
+                            "log_id": existing_log.id,
+                            "started_at": existing_log.started_at,
+                        },
+                    },
+                    status=status.HTTP_409_CONFLICT,
+                )
+
+            # ---------------------------------
+            # MQTT PUMP ON COMMAND THROUGH REDIS
+            # ---------------------------------
+
+            try:
+                subscriber_count = publish_mqtt_command(
+                    topic=topics.MQTT_PUMP_SET_TOPIC,
+                    payload="ON",
+                    qos=1,
+                )
+
+                if subscriber_count == 0:
+                    return Response(
+                        {
+                            "success": False,
+                            "detail": (
+                                "MQTT worker is not available " "to receive commands."
+                            ),
+                        },
+                        status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    )
+
+            except Exception:
+                logger.exception("Failed to send Pump ON command through Redis.")
+
+                return Response(
+                    {
+                        "success": False,
+                        "detail": (
+                            "Unable to send equipment ON command through Redis."
                         ),
                     },
                     status=status.HTTP_503_SERVICE_UNAVAILABLE,
                 )
 
-        except Exception:
-            logger.exception("Failed to send Pump ON command through Redis.")
+            # ---------------------------------
+            # CREATE MANUAL EXECUTION RECORD
+            # ---------------------------------
 
-            return Response(
-                {
-                    "success": False,
-                    "detail": ("Unable to send Pump ON command through Redis."),
-                },
-                status=status.HTTP_503_SERVICE_UNAVAILABLE,
-            )
+            now = timezone.now()
 
-        # ---------------------------------
-        # UPDATE MOTOR LOG AND CONFIG
-        # ---------------------------------
-
-        now = timezone.now()
-
-        with transaction.atomic():
             log = EquipmentManualExecution.objects.create(
                 equipment=equipment,
                 stage=stage,
@@ -1074,15 +1127,16 @@ class MotorOnView(APIView):
         )
 
 
-# =========================================================
-#                  MOTOR OFF VIEW
-# =========================================================
+# ==========================================================
+#                   MOTOR OFF VIEW
+# ==========================================================
 
 
 class MotorOffView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request, equipment_id):
+
         equipment = get_object_or_404(
             Equipment.objects.select_related("equipment_type"),
             id=equipment_id,
@@ -1120,105 +1174,118 @@ class MotorOffView(APIView):
             id=stage_id,
         )
 
-        config = StageEquipmentConfig.objects.filter(
-            equipment=equipment,
-            stage=stage,
-            is_active=True,
-        ).first()
+        with transaction.atomic():
 
-        if not config:
-            return Response(
-                {
-                    "success": False,
-                    "detail": (
-                        "StageEquipmentConfig does not exist "
-                        "for this motor and stage."
-                    ),
-                },
-                status=status.HTTP_400_BAD_REQUEST,
+            config = (
+                StageEquipmentConfig.objects.select_for_update()
+                .filter(
+                    equipment=equipment,
+                    stage=stage,
+                    is_active=True,
+                )
+                .first()
             )
 
-        if config.current_state == "OFF":
-            return Response(
-                {
-                    "success": False,
-                    "detail": "Motor is already OFF.",
-                    "data": {
-                        "config_id": config.id,
-                        "equipment_id": equipment.id,
-                        "stage_id": stage.id,
-                        "current_state": config.current_state,
-                        "status": config.status,
-                    },
-                },
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        open_log = (
-            EquipmentManualExecution.objects.filter(
-                equipment=equipment,
-                stage=stage,
-                action="ON",
-                ended_at__isnull=True,
-            )
-            .order_by("-started_at", "-id")
-            .first()
-        )
-
-        if not open_log:
-            return Response(
-                {
-                    "success": False,
-                    "detail": "No active ON log found for this motor.",
-                },
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        # ---------------------------------
-        # MQTT PUMP OFF COMMAND THROUGH REDIS
-        # ---------------------------------
-
-        try:
-            subscriber_count = publish_mqtt_command(
-                topic=topics.MQTT_PUMP_SET_TOPIC,
-                payload="OFF",
-                qos=1,
-            )
-
-            if subscriber_count == 0:
+            if not config:
                 return Response(
                     {
                         "success": False,
                         "detail": (
-                            "MQTT worker is not available " "to receive commands."
+                            "StageEquipmentConfig does not exist "
+                            "for this motor and stage."
+                        ),
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            if config.current_state == "OFF":
+                return Response(
+                    {
+                        "success": False,
+                        "detail": "Motor is already OFF.",
+                        "data": {
+                            "config_id": config.id,
+                            "equipment_id": equipment.id,
+                            "stage_id": stage.id,
+                            "current_state": config.current_state,
+                            "status": config.status,
+                        },
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            # ---------------------------------
+            # GET EXISTING OPEN ON RECORD
+            # ---------------------------------
+
+            open_log = (
+                EquipmentManualExecution.objects.select_for_update()
+                .filter(
+                    equipment=equipment,
+                    stage=stage,
+                    action="ON",
+                    ended_at__isnull=True,
+                )
+                .order_by("-started_at", "-id")
+                .first()
+            )
+
+            if not open_log:
+                return Response(
+                    {
+                        "success": False,
+                        "detail": (
+                            "No active ON execution record found " "for this motor."
+                        ),
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            # ---------------------------------
+            # MQTT PUMP OFF COMMAND THROUGH REDIS
+            # ---------------------------------
+
+            try:
+                subscriber_count = publish_mqtt_command(
+                    topic=topics.MQTT_PUMP_SET_TOPIC,
+                    payload="OFF",
+                    qos=1,
+                )
+
+                if subscriber_count == 0:
+                    return Response(
+                        {
+                            "success": False,
+                            "detail": (
+                                "MQTT worker is not available " "to receive commands."
+                            ),
+                        },
+                        status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    )
+
+            except Exception:
+                logger.exception("Failed to send Pump OFF command through Redis.")
+
+                return Response(
+                    {
+                        "success": False,
+                        "detail": (
+                            "Unable to send equipment OFF command through Redis."
                         ),
                     },
                     status=status.HTTP_503_SERVICE_UNAVAILABLE,
                 )
 
-        except Exception:
-            logger.exception("Failed to send Pump OFF command through Redis.")
+            # ---------------------------------
+            # UPDATE SAME MANUAL EXECUTION RECORD
+            # ---------------------------------
 
-            return Response(
-                {
-                    "success": False,
-                    "detail": ("Unable to send Pump OFF command through Redis."),
-                },
-                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            now = timezone.now()
+
+            duration = max(
+                0,
+                int((now - open_log.started_at).total_seconds()),
             )
-
-        # ---------------------------------
-        # UPDATE MOTOR LOG AND CONFIG
-        # ---------------------------------
-
-        now = timezone.now()
-
-        duration = max(
-            0,
-            int((now - open_log.started_at).total_seconds()),
-        )
-
-        with transaction.atomic():
 
             open_log.ended_at = now
             open_log.duration_seconds = duration
@@ -1231,7 +1298,6 @@ class MotorOffView(APIView):
             )
 
             config.current_state = "OFF"
-
             config.save(
                 update_fields=[
                     "current_state",
@@ -1242,7 +1308,10 @@ class MotorOffView(APIView):
         return Response(
             {
                 "success": True,
-                "message": "Motor OFF command sent successfully.",
+                "message": (
+                    "Motor OFF command sent successfully. "
+                    "Existing execution record updated."
+                ),
                 "data": {
                     "config_id": config.id,
                     "log_id": open_log.id,
@@ -1257,7 +1326,574 @@ class MotorOffView(APIView):
                     "status": config.status,
                     "started_at": open_log.started_at,
                     "ended_at": open_log.ended_at,
-                    "duration_seconds": duration,
+                    "duration_seconds": open_log.duration_seconds,
+                    "stage": {
+                        "id": stage.id,
+                        "name": stage.name,
+                    },
+                    "performed_by": request.user.id,
+                },
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+# ==========================================================
+#                 FLOW SENSOR ON VIEW
+# ==========================================================
+
+
+class FlowSensorOnView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, equipment_id):
+
+        equipment = get_object_or_404(
+            Equipment.objects.select_related("equipment_type"),
+            id=equipment_id,
+        )
+
+        if not equipment.equipment_type:
+            return Response(
+                {"detail": "Equipment type is not configured."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if "flow sensor" not in equipment.equipment_type.name.lower():
+            return Response(
+                {"detail": "Selected equipment is not a Flow Sensor."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        serializer = EquipmentOnOffSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        stage_id = serializer.validated_data.get("stage_id")
+
+        if not stage_id:
+            return Response(
+                {"detail": "stage_id is required."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        stage = get_object_or_404(TreatmentStage, id=stage_id)
+
+        with transaction.atomic():
+
+            config, created = StageEquipmentConfig.objects.get_or_create(
+                equipment=equipment,
+                stage=stage,
+                defaults={
+                    "current_state": "OFF",
+                    "status": "ACTIVE",
+                    "is_active": True,
+                },
+            )
+
+            config = StageEquipmentConfig.objects.select_for_update().get(id=config.id)
+
+            if not config.is_active:
+                return Response(
+                    {"success": False, "detail": "Flow Sensor is inactive."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            if config.current_state == "ON":
+                return Response(
+                    {"success": False, "detail": "Flow Sensor is already ON."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            open_log = EquipmentManualExecution.objects.filter(
+                equipment=equipment,
+                stage=stage,
+                action="ON",
+                ended_at__isnull=True,
+            ).first()
+
+            if open_log:
+                return Response(
+                    {
+                        "success": False,
+                        "detail": "An unfinished Flow Sensor execution already exists.",
+                        "log_id": open_log.id,
+                    },
+                    status=status.HTTP_409_CONFLICT,
+                )
+
+            try:
+                subscriber_count = publish_mqtt_command(
+                    topic=topics.MQTT_FLOW_SENSOR_SET_TOPIC,
+                    payload="ON",
+                    qos=1,
+                )
+
+                if subscriber_count == 0:
+                    return Response(
+                        {"success": False, "detail": "MQTT worker is unavailable."},
+                        status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    )
+
+            except Exception:
+                logger.exception("Flow Sensor ON command failed.")
+
+                return Response(
+                    {
+                        "success": False,
+                        "detail": "Unable to send Flow Sensor ON command.",
+                    },
+                    status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                )
+
+            now = timezone.now()
+
+            log = EquipmentManualExecution.objects.create(
+                equipment=equipment,
+                stage=stage,
+                action="ON",
+                started_at=now,
+                performed_by=request.user,
+            )
+
+            config.current_state = "ON"
+            config.save(update_fields=["current_state", "updated_at"])
+
+        return Response(
+            {
+                "success": True,
+                "message": "Flow Sensor ON command sent successfully.",
+                "data": {
+                    "config_id": config.id,
+                    "log_id": log.id,
+                    "equipment_id": equipment.id,
+                    "equipment_name": equipment.name,
+                    "equipment_code": equipment.code,
+                    "action": "ON",
+                    "current_state": config.current_state,
+                    "started_at": log.started_at,
+                    "ended_at": log.ended_at,
+                    "duration_seconds": log.duration_seconds,
+                    "stage": {
+                        "id": stage.id,
+                        "name": stage.name,
+                    },
+                    "performed_by": request.user.id,
+                },
+            },
+            status=status.HTTP_201_CREATED,
+        )
+
+
+# ==========================================================
+#                 FLOW SENSOR OFF VIEW
+# ==========================================================
+
+
+class FlowSensorOffView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, equipment_id):
+
+        equipment = get_object_or_404(
+            Equipment.objects.select_related("equipment_type"),
+            id=equipment_id,
+        )
+
+        if not equipment.equipment_type:
+            return Response(
+                {"detail": "Equipment type is not configured."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if "flow sensor" not in equipment.equipment_type.name.lower():
+            return Response(
+                {"detail": "Selected equipment is not a Flow Sensor."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        stage_id = request.data.get("stage_id")
+
+        if not stage_id:
+            return Response(
+                {"detail": "stage_id is required."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        stage = get_object_or_404(TreatmentStage, id=stage_id)
+
+        with transaction.atomic():
+
+            config = (
+                StageEquipmentConfig.objects.select_for_update()
+                .filter(
+                    equipment=equipment,
+                    stage=stage,
+                    is_active=True,
+                )
+                .first()
+            )
+
+            if not config:
+                return Response(
+                    {
+                        "success": False,
+                        "detail": "Flow Sensor configuration not found.",
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            if config.current_state == "OFF":
+                return Response(
+                    {"success": False, "detail": "Flow Sensor is already OFF."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            log = (
+                EquipmentManualExecution.objects.select_for_update()
+                .filter(
+                    equipment=equipment,
+                    stage=stage,
+                    action="ON",
+                    ended_at__isnull=True,
+                )
+                .order_by("-started_at", "-id")
+                .first()
+            )
+
+            if not log:
+                return Response(
+                    {
+                        "success": False,
+                        "detail": "No active Flow Sensor execution found.",
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            try:
+                subscriber_count = publish_mqtt_command(
+                    topic=topics.MQTT_FLOW_SENSOR_SET_TOPIC,
+                    payload="OFF",
+                    qos=1,
+                )
+
+                if subscriber_count == 0:
+                    return Response(
+                        {"success": False, "detail": "MQTT worker is unavailable."},
+                        status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    )
+
+            except Exception:
+                logger.exception("Flow Sensor OFF command failed.")
+
+                return Response(
+                    {
+                        "success": False,
+                        "detail": "Unable to send Flow Sensor OFF command.",
+                    },
+                    status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                )
+
+            now = timezone.now()
+
+            log.ended_at = now
+            log.duration_seconds = max(
+                0,
+                int((now - log.started_at).total_seconds()),
+            )
+
+            log.save(update_fields=["ended_at", "duration_seconds"])
+
+            config.current_state = "OFF"
+            config.save(update_fields=["current_state", "updated_at"])
+
+        return Response(
+            {
+                "success": True,
+                "message": "Flow Sensor OFF command sent successfully. Existing execution updated.",
+                "data": {
+                    "config_id": config.id,
+                    "log_id": log.id,
+                    "equipment_id": equipment.id,
+                    "equipment_name": equipment.name,
+                    "equipment_code": equipment.code,
+                    "action": "OFF",
+                    "current_state": config.current_state,
+                    "started_at": log.started_at,
+                    "ended_at": log.ended_at,
+                    "duration_seconds": log.duration_seconds,
+                    "stage": {
+                        "id": stage.id,
+                        "name": stage.name,
+                    },
+                    "performed_by": request.user.id,
+                },
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+# ==========================================================
+#                 LEVEL SENSOR ON VIEW
+# ==========================================================
+
+class LevelSensorOnView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, equipment_id):
+
+        equipment = get_object_or_404(
+            Equipment.objects.select_related("equipment_type"),
+            id=equipment_id,
+        )
+
+        if not equipment.equipment_type:
+            return Response(
+                {"detail": "Equipment type is not configured."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if "level sensor" not in equipment.equipment_type.name.lower():
+            return Response(
+                {"detail": "Selected equipment is not a Level Sensor."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        serializer = EquipmentOnOffSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        stage_id = serializer.validated_data.get("stage_id")
+
+        if not stage_id:
+            return Response(
+                {"detail": "stage_id is required."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        stage = get_object_or_404(TreatmentStage, id=stage_id)
+
+        with transaction.atomic():
+
+            config, created = StageEquipmentConfig.objects.get_or_create(
+                equipment=equipment,
+                stage=stage,
+                defaults={
+                    "current_state": "OFF",
+                    "status": "ACTIVE",
+                    "is_active": True,
+                },
+            )
+
+            config = StageEquipmentConfig.objects.select_for_update().get(
+                id=config.id
+            )
+
+            if not config.is_active:
+                return Response(
+                    {"success": False, "detail": "Level Sensor is inactive."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            if config.current_state == "ON":
+                return Response(
+                    {"success": False, "detail": "Level Sensor is already ON."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            open_log = EquipmentManualExecution.objects.filter(
+                equipment=equipment,
+                stage=stage,
+                action="ON",
+                ended_at__isnull=True,
+            ).first()
+
+            if open_log:
+                return Response(
+                    {
+                        "success": False,
+                        "detail": "An unfinished Level Sensor execution already exists.",
+                        "log_id": open_log.id,
+                    },
+                    status=status.HTTP_409_CONFLICT,
+                )
+
+            try:
+                subscriber_count = publish_mqtt_command(
+                    topic=topics.MQTT_LEVEL_SENSOR_SET_TOPIC,
+                    payload="ON",
+                    qos=1,
+                )
+
+                if subscriber_count == 0:
+                    return Response(
+                        {"success": False, "detail": "MQTT worker is unavailable."},
+                        status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    )
+
+            except Exception:
+                logger.exception("Level Sensor ON command failed.")
+
+                return Response(
+                    {"success": False, "detail": "Unable to send Level Sensor ON command."},
+                    status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                )
+
+            now = timezone.now()
+
+            log = EquipmentManualExecution.objects.create(
+                equipment=equipment,
+                stage=stage,
+                action="ON",
+                started_at=now,
+                performed_by=request.user,
+            )
+
+            config.current_state = "ON"
+            config.save(update_fields=["current_state", "updated_at"])
+
+        return Response(
+            {
+                "success": True,
+                "message": "Level Sensor ON command sent successfully.",
+                "data": {
+                    "config_id": config.id,
+                    "log_id": log.id,
+                    "equipment_id": equipment.id,
+                    "equipment_name": equipment.name,
+                    "equipment_code": equipment.code,
+                    "action": "ON",
+                    "current_state": config.current_state,
+                    "started_at": log.started_at,
+                    "ended_at": log.ended_at,
+                    "duration_seconds": log.duration_seconds,
+                    "stage": {
+                        "id": stage.id,
+                        "name": stage.name,
+                    },
+                    "performed_by": request.user.id,
+                },
+            },
+            status=status.HTTP_201_CREATED,
+        )
+
+
+# ==========================================================
+#                 LEVEL SENSOR OFF VIEW
+# ==========================================================
+
+class LevelSensorOffView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, equipment_id):
+
+        equipment = get_object_or_404(
+            Equipment.objects.select_related("equipment_type"),
+            id=equipment_id,
+        )
+
+        if not equipment.equipment_type:
+            return Response(
+                {"detail": "Equipment type is not configured."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if "level sensor" not in equipment.equipment_type.name.lower():
+            return Response(
+                {"detail": "Selected equipment is not a Level Sensor."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        stage_id = request.data.get("stage_id")
+
+        if not stage_id:
+            return Response(
+                {"detail": "stage_id is required."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        stage = get_object_or_404(TreatmentStage, id=stage_id)
+
+        with transaction.atomic():
+
+            config = StageEquipmentConfig.objects.select_for_update().filter(
+                equipment=equipment,
+                stage=stage,
+                is_active=True,
+            ).first()
+
+            if not config:
+                return Response(
+                    {"success": False, "detail": "Level Sensor configuration not found."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            if config.current_state == "OFF":
+                return Response(
+                    {"success": False, "detail": "Level Sensor is already OFF."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            log = EquipmentManualExecution.objects.select_for_update().filter(
+                equipment=equipment,
+                stage=stage,
+                action="ON",
+                ended_at__isnull=True,
+            ).order_by("-started_at", "-id").first()
+
+            if not log:
+                return Response(
+                    {"success": False, "detail": "No active Level Sensor execution found."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            try:
+                subscriber_count = publish_mqtt_command(
+                    topic=topics.MQTT_LEVEL_SENSOR_SET_TOPIC,
+                    payload="OFF",
+                    qos=1,
+                )
+
+                if subscriber_count == 0:
+                    return Response(
+                        {"success": False, "detail": "MQTT worker is unavailable."},
+                        status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    )
+
+            except Exception:
+                logger.exception("Level Sensor OFF command failed.")
+
+                return Response(
+                    {"success": False, "detail": "Unable to send Level Sensor OFF command."},
+                    status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                )
+
+            now = timezone.now()
+
+            log.ended_at = now
+            log.duration_seconds = max(
+                0,
+                int((now - log.started_at).total_seconds()),
+            )
+
+            log.save(update_fields=["ended_at", "duration_seconds"])
+
+            config.current_state = "OFF"
+            config.save(update_fields=["current_state", "updated_at"])
+
+        return Response(
+            {
+                "success": True,
+                "message": "Level Sensor OFF command sent successfully. Existing execution updated.",
+                "data": {
+                    "config_id": config.id,
+                    "log_id": log.id,
+                    "equipment_id": equipment.id,
+                    "equipment_name": equipment.name,
+                    "equipment_code": equipment.code,
+                    "action": "OFF",
+                    "current_state": config.current_state,
+                    "started_at": log.started_at,
+                    "ended_at": log.ended_at,
+                    "duration_seconds": log.duration_seconds,
                     "stage": {
                         "id": stage.id,
                         "name": stage.name,
@@ -1964,308 +2600,6 @@ class CoagulantDosingMotorAutoOnView(APIView):
         )
 
 
-# ==============================================================
-#                           BLOWER ON
-# ==============================================================
-class BlowerOnView(APIView):
-    permission_classes = [IsAuthenticated]
-
-    def post(self, request, equipment_id):
-        equipment = get_object_or_404(
-            Equipment.objects.select_related("equipment_type"),
-            id=equipment_id,
-        )
-
-        if not equipment.equipment_type:
-            return Response(
-                {"detail": "Equipment type is not configured."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        equipment_type = equipment.equipment_type.name.lower()
-
-        if "blower" not in equipment_type:
-            return Response(
-                {
-                    "detail": (
-                        "This equipment is not a Blower. "
-                        f"Current type: {equipment.equipment_type.name}"
-                    )
-                },
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        stage_id = request.data.get("stage_id")
-
-        if not stage_id:
-            return Response(
-                {"detail": "stage_id is required."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        stage = get_object_or_404(
-            TreatmentStage,
-            id=stage_id,
-        )
-
-        config, created = StageEquipmentConfig.objects.get_or_create(
-            equipment=equipment,
-            stage=stage,
-        )
-
-        if config.current_state == "ON":
-            latest_on_log = (
-                EquipmentManualExecution.objects.filter(
-                    equipment=equipment,
-                    stage=stage,
-                    action="ON",
-                    ended_at__isnull=True,
-                )
-                .order_by("-started_at", "-id")
-                .first()
-            )
-
-            return Response(
-                {
-                    "success": False,
-                    "detail": "Blower is already ON.",
-                    "data": {
-                        "config_id": config.id,
-                        "log_id": latest_on_log.id if latest_on_log else None,
-                        "equipment_id": equipment.id,
-                        "equipment_name": equipment.name,
-                        "equipment_code": equipment.code,
-                        "action": "ON",
-                        "status": config.status,
-                        "current_state": config.current_state,
-                        "started_at": (
-                            latest_on_log.started_at if latest_on_log else None
-                        ),
-                        "ended_at": None,
-                        "duration_seconds": 0,
-                        "stage": {
-                            "id": stage.id,
-                            "name": stage.name,
-                        },
-                    },
-                },
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        now = timezone.now()
-
-        with transaction.atomic():
-            log = EquipmentManualExecution.objects.create(
-                equipment=equipment,
-                stage=stage,
-                action="ON",
-                started_at=now,
-                performed_by=request.user,
-            )
-
-            config.current_state = "ON"
-
-            config.save(
-                update_fields=[
-                    "current_state",
-                    "updated_at",
-                ]
-            )
-
-        return Response(
-            {
-                "success": True,
-                "message": "Blower turned ON successfully.",
-                "data": {
-                    "config_id": config.id,
-                    "log_id": log.id,
-                    "equipment": {
-                        "id": equipment.id,
-                        "name": equipment.name,
-                        "code": equipment.code,
-                        "equipment_type": equipment.equipment_type.name,
-                    },
-                    "action": "ON",
-                    "status": config.status,
-                    "current_state": config.current_state,
-                    "started_at": log.started_at,
-                    "ended_at": None,
-                    "duration_seconds": 0,
-                    "stage": {
-                        "id": stage.id,
-                        "name": stage.name,
-                    },
-                    "performed_by": request.user.id,
-                },
-            },
-            status=status.HTTP_201_CREATED,
-        )
-
-
-# ==============================================================
-#                           BLOWER OFF
-# ==============================================================
-class BlowerOffView(APIView):
-    permission_classes = [IsAuthenticated]
-
-    def post(self, request, equipment_id):
-        equipment = get_object_or_404(
-            Equipment.objects.select_related("equipment_type"),
-            id=equipment_id,
-        )
-
-        if not equipment.equipment_type:
-            return Response(
-                {"detail": "Equipment type is not configured."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        equipment_type = equipment.equipment_type.name.lower()
-
-        if "blower" not in equipment_type:
-            return Response(
-                {
-                    "detail": (
-                        "This equipment is not a Blower. "
-                        f"Current type: {equipment.equipment_type.name}"
-                    )
-                },
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        stage_id = request.data.get("stage_id")
-
-        if not stage_id:
-            return Response(
-                {"detail": "stage_id is required."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        stage = get_object_or_404(
-            TreatmentStage,
-            id=stage_id,
-        )
-
-        config = StageEquipmentConfig.objects.filter(
-            equipment=equipment,
-            stage=stage,
-        ).first()
-
-        if not config:
-            return Response(
-                {
-                    "success": False,
-                    "detail": "StageEquipmentConfig does not exist for this blower and stage.",
-                    "equipment_id": equipment.id,
-                    "stage_id": stage.id,
-                },
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        if config.current_state == "OFF":
-            return Response(
-                {
-                    "success": False,
-                    "detail": "Blower is already OFF.",
-                    "data": {
-                        "config_id": config.id,
-                        "equipment_id": equipment.id,
-                        "stage_id": stage.id,
-                        "status": config.status,
-                        "current_state": config.current_state,
-                    },
-                },
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        open_log = (
-            EquipmentManualExecution.objects.filter(
-                equipment=equipment,
-                stage=stage,
-                action="ON",
-                ended_at__isnull=True,
-            )
-            .order_by("-started_at", "-id")
-            .first()
-        )
-
-        if not open_log:
-            return Response(
-                {
-                    "success": False,
-                    "detail": "No open ON log found for this blower.",
-                },
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        now = timezone.now()
-
-        duration = max(
-            0,
-            int((now - open_log.started_at).total_seconds()),
-        )
-
-        with transaction.atomic():
-            open_log.ended_at = now
-            open_log.duration_seconds = duration
-
-            open_log.save(
-                update_fields=[
-                    "ended_at",
-                    "duration_seconds",
-                ]
-            )
-
-            off_log = EquipmentManualExecution.objects.create(
-                equipment=equipment,
-                stage=stage,
-                action="OFF",
-                started_at=now,
-                ended_at=now,
-                duration_seconds=duration,
-                performed_by=request.user,
-            )
-
-            config.current_state = "OFF"
-
-            config.save(
-                update_fields=[
-                    "current_state",
-                    "updated_at",
-                ]
-            )
-
-        return Response(
-            {
-                "success": True,
-                "message": "Blower turned OFF successfully.",
-                "data": {
-                    "config_id": config.id,
-                    "log_id": off_log.id,
-                    "previous_on_log_id": open_log.id,
-                    "equipment": {
-                        "id": equipment.id,
-                        "name": equipment.name,
-                        "code": equipment.code,
-                        "equipment_type": equipment.equipment_type.name,
-                    },
-                    "action": "OFF",
-                    "status": config.status,
-                    "current_state": config.current_state,
-                    "started_at": open_log.started_at,
-                    "ended_at": now,
-                    "duration_seconds": duration,
-                    "stage": {
-                        "id": stage.id,
-                        "name": stage.name,
-                    },
-                    "performed_by": request.user.id,
-                },
-            },
-            status=status.HTTP_200_OK,
-        )
-
-
 class AssetCategoryCardsAPIView(APIView):
     """
     Returns category summaries and equipment counts.
@@ -2385,7 +2719,7 @@ class AssetCategoryCardsAPIView(APIView):
 #         )
 
 #         search = request.query_params.get("search", "").strip()
- 
+
 #         if search:
 #             queryset = queryset.filter(
 #                 models.Q(name__icontains=search)
@@ -2508,8 +2842,6 @@ class AssetCategoryCardsAPIView(APIView):
 #         )
 
 
-
-
 from django.db import models
 from django.db.models import Exists, OuterRef, Prefetch
 from django.core.paginator import Paginator, EmptyPage
@@ -2543,9 +2875,7 @@ class AssetDetailsListAPIView(APIView):
                 user=request.user,
                 equipment_type__is_active=True,
             )
-            .annotate(
-                is_online=Exists(active_configuration)
-            )
+            .annotate(is_online=Exists(active_configuration))
             .select_related(
                 "equipment_type",
             )
@@ -2553,9 +2883,9 @@ class AssetDetailsListAPIView(APIView):
                 "stage_configurations",
                 Prefetch(
                     "treatment_stages",
-                    queryset=TreatmentStage.objects.filter(
-                        is_active=True
-                    ).order_by("sequence"),
+                    queryset=TreatmentStage.objects.filter(is_active=True).order_by(
+                        "sequence"
+                    ),
                 ),
             )
             .order_by("name", "id")
@@ -2565,9 +2895,7 @@ class AssetDetailsListAPIView(APIView):
         # 2. SEARCH FILTER
         # -------------------------------------------------
 
-        search = request.query_params.get(
-            "search", ""
-        ).strip()
+        search = request.query_params.get("search", "").strip()
 
         if search:
             queryset = queryset.filter(
@@ -2587,23 +2915,17 @@ class AssetDetailsListAPIView(APIView):
 
             if not category_id.isdigit():
                 return Response(
-                    {
-                        "error": "category must be a valid category ID."
-                    },
+                    {"error": "category must be a valid category ID."},
                     status=status.HTTP_400_BAD_REQUEST,
                 )
 
-            queryset = queryset.filter(
-                equipment_type_id=int(category_id)
-            )
+            queryset = queryset.filter(equipment_type_id=int(category_id))
 
         # -------------------------------------------------
         # 4. STATUS FILTER
         # -------------------------------------------------
 
-        requested_status = request.query_params.get(
-            "status", ""
-        ).strip().upper()
+        requested_status = request.query_params.get("status", "").strip().upper()
 
         valid_statuses = {
             "ONLINE",
@@ -2612,52 +2934,38 @@ class AssetDetailsListAPIView(APIView):
 
         if requested_status and requested_status not in valid_statuses:
             return Response(
-                {
-                    "error": "Invalid status. Use ONLINE or OFFLINE."
-                },
+                {"error": "Invalid status. Use ONLINE or OFFLINE."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
         if requested_status == "ONLINE":
 
-            queryset = queryset.filter(
-                is_online=True
-            )
+            queryset = queryset.filter(is_online=True)
 
         elif requested_status == "OFFLINE":
 
-            queryset = queryset.filter(
-                is_online=False
-            )
+            queryset = queryset.filter(is_online=False)
 
         # -------------------------------------------------
         # 5. PAGINATION VALIDATION
         # -------------------------------------------------
 
         try:
-            page_number = int(
-                request.query_params.get("page", "1")
-            )
+            page_number = int(request.query_params.get("page", "1"))
 
-            page_size = int(
-                request.query_params.get("page_size", "10")
-            )
+            page_size = int(request.query_params.get("page_size", "10"))
 
         except (ValueError, TypeError):
 
             return Response(
-                {
-                    "error": "page and page_size must be integers."
-                },
+                {"error": "page and page_size must be integers."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
         if page_number < 1 or page_size < 1 or page_size > 100:
 
             return Response(
-                {
-                    "error": "page must be >= 1; page_size must be 1-100."
-                },
+                {"error": "page must be >= 1; page_size must be 1-100."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
@@ -2676,9 +2984,7 @@ class AssetDetailsListAPIView(APIView):
         except EmptyPage:
 
             return Response(
-                {
-                    "error": "Requested page does not exist."
-                },
+                {"error": "Requested page does not exist."},
                 status=status.HTTP_404_NOT_FOUND,
             )
 
@@ -2696,17 +3002,10 @@ class AssetDetailsListAPIView(APIView):
             # Get prefetched configurations
             configurations = equipment.stage_configurations.all()
 
-            current_states = [
-                config.current_state
-                for config in configurations
-            ]
+            current_states = [config.current_state for config in configurations]
 
             # Determine equipment status
-            display_status = (
-                "ONLINE"
-                if equipment.is_online
-                else "OFFLINE"
-            )
+            display_status = "ONLINE" if equipment.is_online else "OFFLINE"
 
             # Get prefetched active treatment stages
             stages = [
@@ -2745,7 +3044,6 @@ class AssetDetailsListAPIView(APIView):
             },
             status=status.HTTP_200_OK,
         )
-
 
 
 # =========================================================
