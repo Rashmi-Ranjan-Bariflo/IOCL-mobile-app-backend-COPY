@@ -29,8 +29,25 @@ restore_env
 echo ">> Keep current image as rollback"
 docker tag $IMAGE:latest $IMAGE:previous 2>/dev/null || true
 
-echo ">> Build new image"
-docker build -t $IMAGE:latest .
+echo ">> Build candidate image"
+docker build -t "$IMAGE:candidate" .
+
+echo ">> Validate required dependencies"
+docker run --rm --entrypoint python "$IMAGE:candidate" \
+  -c "import whitenoise; import paho.mqtt.client; import PIL; print('Dependencies OK')"
+
+docker run --rm --entrypoint python "$IMAGE:candidate" \
+  -m pip check
+
+echo ">> Validate WSGI application"
+docker run --rm \
+  --network "$NETWORK" \
+  --env-file .env \
+  "$IMAGE:candidate" \
+  python -c "from iocl_backend.wsgi import application; print('WSGI OK')"
+
+echo ">> Promote validated image"
+docker tag "$IMAGE:candidate" "$IMAGE:latest"
 
 echo ">> Run migrations"
 docker run --rm --network $NETWORK --env-file .env $IMAGE:latest \
@@ -66,7 +83,7 @@ start_mqtt() {
 
 web_healthy() {
   for i in $(seq 1 20); do
-    code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/ || true)
+    code=$(/usr/bin/curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/ || true)
     if [ -n "$code" ] && [ "$code" != "000" ] && [ "$code" -lt 500 ]; then return 0; fi
     sleep 3
   done
