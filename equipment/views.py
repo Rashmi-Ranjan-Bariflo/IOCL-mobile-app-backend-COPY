@@ -606,6 +606,7 @@ class ValveOnView(APIView):
                 "message": "Valve ON command sent successfully.",
                 "data": {
                     "config_id": config.id,
+                    "log_id": log.id,
                     "equipment": {
                         "id": equipment.id,
                         "name": equipment.name,
@@ -619,7 +620,10 @@ class ValveOnView(APIView):
                         "id": stage.id,
                         "name": stage.name,
                     },
-                    "message": ("Waiting for device status confirmation."),
+                    "started_at": log.started_at,
+                    "ended_at": log.ended_at,
+                    "duration_seconds": log.duration_seconds,
+                    "message": "Waiting for device status confirmation.",
                 },
             },
             status=status.HTTP_200_OK,
@@ -670,147 +674,114 @@ class ValveOffView(APIView):
             id=stage_id,
         )
 
-        config = StageEquipmentConfig.objects.filter(
-            equipment=equipment,
-            stage=stage,
-            is_active=True,
-        ).first()
+        with transaction.atomic():
 
-        if not config:
-            return Response(
-                {
-                    "success": False,
-                    "detail": (
-                        "StageEquipmentConfig does not exist "
-                        "for this valve and stage."
-                    ),
-                },
-                status=status.HTTP_400_BAD_REQUEST,
+            config = (
+                StageEquipmentConfig.objects.select_for_update()
+                .filter(
+                    equipment=equipment,
+                    stage=stage,
+                    is_active=True,
+                )
+                .first()
             )
 
-        if config.current_state == "OFF":
-            return Response(
-                {
-                    "success": False,
-                    "detail": "Valve is already OFF.",
-                    "data": {
-                        "config_id": config.id,
-                        "equipment_id": equipment.id,
-                        "stage_id": stage.id,
-                        "current_state": config.current_state,
-                        "status": config.status,
-                    },
-                },
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        # ---------------------------------
-        # CHECK MOTOR / PUMP STATE
-        # ---------------------------------
-
-        active_motor = (
-            StageEquipmentConfig.objects.filter(
-                stage=stage,
-                equipment__equipment_type__name__iregex=r"motor|pump",
-                is_active=True,
-                current_state="ON",
-            )
-            .select_related(
-                "equipment",
-                "equipment__equipment_type",
-            )
-            .first()
-        )
-
-        if active_motor:
-            return Response(
-                {
-                    "success": False,
-                    "detail": "Cannot turn Valve OFF. Turn OFF the Motor/Pump first.",
-                    "data": {
-                        "motor_config_id": active_motor.id,
-                        "motor_equipment_id": active_motor.equipment.id,
-                        "motor_name": active_motor.equipment.name,
-                        "motor_code": active_motor.equipment.code,
-                        "motor_current_state": active_motor.current_state,
-                        "stage": {
-                            "id": stage.id,
-                            "name": stage.name,
-                        },
-                    },
-                },
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        # ---------------------------------
-        # GET ACTIVE VALVE ON LOG
-        # ---------------------------------
-
-        open_log = (
-            EquipmentManualExecution.objects.filter(
-                equipment=equipment,
-                stage=stage,
-                action="ON",
-                ended_at__isnull=True,
-            )
-            .order_by("-started_at", "-id")
-            .first()
-        )
-
-        if not open_log:
-            return Response(
-                {
-                    "success": False,
-                    "detail": "No active ON log found for this valve.",
-                },
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        # ---------------------------------
-        # MQTT VALVE OFF COMMAND THROUGH REDIS
-        # ---------------------------------
-
-        try:
-            subscriber_count = publish_mqtt_command(
-                topic=topics.VALVE_CONTROL,
-                payload="OFF",
-                qos=1,
-            )
-
-            if subscriber_count == 0:
+            if not config:
                 return Response(
                     {
                         "success": False,
                         "detail": (
-                            "MQTT worker is not available " "to receive commands."
+                            "StageEquipmentConfig does not exist "
+                            "for this valve and stage."
                         ),
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            if config.current_state == "OFF":
+                return Response(
+                    {
+                        "success": False,
+                        "detail": "Valve is already OFF.",
+                        "data": {
+                            "config_id": config.id,
+                            "equipment_id": equipment.id,
+                            "stage_id": stage.id,
+                            "current_state": config.current_state,
+                            "status": config.status,
+                        },
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            # ---------------------------------
+            # GET ACTIVE VALVE ON LOG
+            # ---------------------------------
+
+            open_log = (
+                EquipmentManualExecution.objects.select_for_update()
+                .filter(
+                    equipment=equipment,
+                    stage=stage,
+                    action="ON",
+                    ended_at__isnull=True,
+                )
+                .order_by("-started_at", "-id")
+                .first()
+            )
+
+            if not open_log:
+                return Response(
+                    {
+                        "success": False,
+                        "detail": "No active ON log found for this valve.",
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            # ---------------------------------
+            # MQTT VALVE OFF COMMAND THROUGH REDIS
+            # ---------------------------------
+
+            try:
+                subscriber_count = publish_mqtt_command(
+                    topic=topics.VALVE_CONTROL.format(equipment.code),
+                    payload="OFF",
+                    qos=1,
+                )
+
+                if subscriber_count == 0:
+                    return Response(
+                        {
+                            "success": False,
+                            "detail": (
+                                "MQTT worker is not available " "to receive commands."
+                            ),
+                        },
+                        status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    )
+
+            except Exception:
+                logger.exception("Failed to send Valve OFF command through Redis.")
+
+                return Response(
+                    {
+                        "success": False,
+                        "detail": ("Unable to send Valve OFF command through Redis."),
                     },
                     status=status.HTTP_503_SERVICE_UNAVAILABLE,
                 )
 
-        except Exception:
-            logger.exception("Failed to send Valve OFF command through Redis.")
+            # ---------------------------------
+            # UPDATE VALVE LOG AND CONFIG
+            # ---------------------------------
 
-            return Response(
-                {
-                    "success": False,
-                    "detail": ("Unable to send Valve OFF command through Redis."),
-                },
-                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            now = timezone.now()
+
+            duration = max(
+                0,
+                int((now - open_log.started_at).total_seconds()),
             )
-
-        # ---------------------------------
-        # UPDATE VALVE LOG AND CONFIG
-        # ---------------------------------
-
-        now = timezone.now()
-
-        duration = max(
-            0,
-            int((now - open_log.started_at).total_seconds()),
-        )
-
-        with transaction.atomic():
 
             open_log.ended_at = now
             open_log.duration_seconds = duration
@@ -848,8 +819,8 @@ class ValveOffView(APIView):
                     "current_state": config.current_state,
                     "status": config.status,
                     "started_at": open_log.started_at,
-                    "started_at": open_log.started_at,
                     "ended_at": open_log.ended_at,
+                    "duration_seconds": open_log.duration_seconds,
                     "stage": {
                         "id": stage.id,
                         "name": stage.name,
@@ -962,41 +933,7 @@ class MotorOnView(APIView):
                                 "id": stage.id,
                                 "name": stage.name,
                             },
-                        },
-                    },
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
-
-            # ---------------------------------
-            # CHECK ACTIVE VALVE
-            # ---------------------------------
-
-            active_valve = (
-                StageEquipmentConfig.objects.select_for_update()
-                .filter(
-                    stage=stage,
-                    equipment__equipment_type__name__icontains="valve",
-                    current_state="ON",
-                    is_active=True,
-                )
-                .select_related(
-                    "equipment",
-                    "equipment__equipment_type",
-                )
-                .first()
-            )
-
-            if not active_valve:
-                return Response(
-                    {
-                        "success": False,
-                        "detail": (
-                            "Cannot turn Motor ON. "
-                            "No active valve is ON in this stage."
-                        ),
-                        "stage": {
-                            "id": stage.id,
-                            "name": stage.name,
+                            "started_at": (open_log.started_at if open_log else None),
                         },
                     },
                     status=status.HTTP_400_BAD_REQUEST,
@@ -1115,12 +1052,6 @@ class MotorOnView(APIView):
                         "name": stage.name,
                     },
                     "performed_by": request.user.id,
-                    "valve": {
-                        "config_id": active_valve.id,
-                        "equipment_id": active_valve.equipment.id,
-                        "name": active_valve.equipment.name,
-                        "current_state": active_valve.current_state,
-                    },
                 },
             },
             status=status.HTTP_201_CREATED,
