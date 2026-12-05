@@ -1636,6 +1636,7 @@ class FlowSensorOffView(APIView):
 #                 LEVEL SENSOR ON VIEW
 # ==========================================================
 
+
 class LevelSensorOnView(APIView):
     permission_classes = [IsAuthenticated]
 
@@ -1683,9 +1684,7 @@ class LevelSensorOnView(APIView):
                 },
             )
 
-            config = StageEquipmentConfig.objects.select_for_update().get(
-                id=config.id
-            )
+            config = StageEquipmentConfig.objects.select_for_update().get(id=config.id)
 
             if not config.is_active:
                 return Response(
@@ -1733,7 +1732,10 @@ class LevelSensorOnView(APIView):
                 logger.exception("Level Sensor ON command failed.")
 
                 return Response(
-                    {"success": False, "detail": "Unable to send Level Sensor ON command."},
+                    {
+                        "success": False,
+                        "detail": "Unable to send Level Sensor ON command.",
+                    },
                     status=status.HTTP_503_SERVICE_UNAVAILABLE,
                 )
 
@@ -1780,6 +1782,7 @@ class LevelSensorOnView(APIView):
 #                 LEVEL SENSOR OFF VIEW
 # ==========================================================
 
+
 class LevelSensorOffView(APIView):
     permission_classes = [IsAuthenticated]
 
@@ -1814,15 +1817,22 @@ class LevelSensorOffView(APIView):
 
         with transaction.atomic():
 
-            config = StageEquipmentConfig.objects.select_for_update().filter(
-                equipment=equipment,
-                stage=stage,
-                is_active=True,
-            ).first()
+            config = (
+                StageEquipmentConfig.objects.select_for_update()
+                .filter(
+                    equipment=equipment,
+                    stage=stage,
+                    is_active=True,
+                )
+                .first()
+            )
 
             if not config:
                 return Response(
-                    {"success": False, "detail": "Level Sensor configuration not found."},
+                    {
+                        "success": False,
+                        "detail": "Level Sensor configuration not found.",
+                    },
                     status=status.HTTP_400_BAD_REQUEST,
                 )
 
@@ -1832,16 +1842,24 @@ class LevelSensorOffView(APIView):
                     status=status.HTTP_400_BAD_REQUEST,
                 )
 
-            log = EquipmentManualExecution.objects.select_for_update().filter(
-                equipment=equipment,
-                stage=stage,
-                action="ON",
-                ended_at__isnull=True,
-            ).order_by("-started_at", "-id").first()
+            log = (
+                EquipmentManualExecution.objects.select_for_update()
+                .filter(
+                    equipment=equipment,
+                    stage=stage,
+                    action="ON",
+                    ended_at__isnull=True,
+                )
+                .order_by("-started_at", "-id")
+                .first()
+            )
 
             if not log:
                 return Response(
-                    {"success": False, "detail": "No active Level Sensor execution found."},
+                    {
+                        "success": False,
+                        "detail": "No active Level Sensor execution found.",
+                    },
                     status=status.HTTP_400_BAD_REQUEST,
                 )
 
@@ -1862,7 +1880,10 @@ class LevelSensorOffView(APIView):
                 logger.exception("Level Sensor OFF command failed.")
 
                 return Response(
-                    {"success": False, "detail": "Unable to send Level Sensor OFF command."},
+                    {
+                        "success": False,
+                        "detail": "Unable to send Level Sensor OFF command.",
+                    },
                     status=status.HTTP_503_SERVICE_UNAVAILABLE,
                 )
 
@@ -1964,10 +1985,12 @@ class EquipmentManualExecutionByEquipmentView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request, equipment_id):
+
         equipment = get_object_or_404(
             Equipment.objects.select_related("equipment_type"),
             id=equipment_id,
         )
+
         logs = (
             EquipmentManualExecution.objects.select_related(
                 "equipment",
@@ -1978,26 +2001,48 @@ class EquipmentManualExecutionByEquipmentView(APIView):
             .filter(equipment_id=equipment_id)
             .order_by("-started_at", "-id")
         )
+
+        # ---------------------------------
+        # FILTER BY ACTION
+        # ---------------------------------
+
         action = request.query_params.get("action")
         stage_id = request.query_params.get("stage_id")
+
         if action:
-            logs = logs.filter(action=action.upper())
+            action = action.upper()
+
+            if action not in ["ON", "OFF"]:
+                return Response(
+                    {
+                        "success": False,
+                        "message": "Invalid action. Use ON or OFF.",
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            if action == "ON":
+                logs = logs.filter(ended_at__isnull=True)
+            else:
+                logs = logs.filter(ended_at__isnull=False)
+
+        # ---------------------------------
+        # FILTER BY STAGE
+        # ---------------------------------
+
         if stage_id:
             logs = logs.filter(stage_id=stage_id)
+
+        # ---------------------------------
+        # EXECUTION HISTORY
+        # ---------------------------------
+
         data = []
+
         for log in logs:
-            previous_on_log = None
-            if log.action == "OFF":
-                previous_on_log = (
-                    EquipmentManualExecution.objects.filter(
-                        equipment_id=log.equipment_id,
-                        stage=log.stage,
-                        action="ON",
-                        started_at__lt=log.started_at,
-                    )
-                    .order_by("-started_at", "-id")
-                    .first()
-                )
+
+            is_running = log.ended_at is None
+
             data.append(
                 {
                     "id": log.id,
@@ -2020,24 +2065,22 @@ class EquipmentManualExecutionByEquipmentView(APIView):
                         else None
                     ),
                     "action": log.action,
-                    "previous_on_log_id": (
-                        previous_on_log.id if previous_on_log else None
-                    ),
-                    "on_time": (
-                        previous_on_log.started_at
-                        if previous_on_log
-                        else (log.started_at if log.action == "ON" else None)
-                    ),
-                    "off_time": log.ended_at if log.action == "OFF" else None,
+                    "on_time": log.started_at,
+                    "off_time": log.ended_at,
                     "started_at": log.started_at,
                     "ended_at": log.ended_at,
                     "duration_seconds": log.duration_seconds,
-                    "performed_by": getattr(
-                        log.performed_by, "username", str(log.performed_by)
-                    ),
+                    "is_running": is_running,
+                    "execution_status": ("RUNNING" if is_running else "COMPLETED"),
+                    "performed_by": str(log.performed_by) if log.performed_by else None,
                     "created_at": log.created_at,
                 }
             )
+
+        # ---------------------------------
+        # CURRENT EQUIPMENT CONFIGURATION
+        # ---------------------------------
+
         config = (
             StageEquipmentConfig.objects.filter(
                 equipment=equipment,
@@ -2046,10 +2089,17 @@ class EquipmentManualExecutionByEquipmentView(APIView):
             .order_by("-id")
             .first()
         )
+
+        current_state = config.current_state if config else "OFF"
+
+        # ---------------------------------
+        # RESPONSE
+        # ---------------------------------
+
         return Response(
             {
                 "success": True,
-                "message": "Equipment manual logs retrieved successfully.",
+                "message": "Equipment manual execution history retrieved successfully.",
                 "equipment": {
                     "id": equipment.id,
                     "name": equipment.name,
@@ -2060,9 +2110,9 @@ class EquipmentManualExecutionByEquipmentView(APIView):
                         else None
                     ),
                 },
-                "current_state": config.current_state if config else "OFF",
+                "current_state": current_state,
                 "status": config.status if config else "INACTIVE",
-                "is_running": config.current_state == "ON" if config else False,
+                "is_running": current_state == "ON",
                 "count": len(data),
                 "data": data,
             },
