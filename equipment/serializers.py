@@ -176,9 +176,9 @@ class EquipmentSerializer(serializers.ModelSerializer):
 
 
 class EquipmentOnOffSerializer(serializers.Serializer):
-    """Input serializer for ON / OFF actions"""
     stage_id = serializers.IntegerField(required=False, allow_null=True)
     process_id = serializers.IntegerField(required=False, allow_null=True)
+    confirm_without_valve = serializers.BooleanField(required=False,default=False)
 
 
 class EquipmentManualExecutionSerializer(serializers.ModelSerializer):

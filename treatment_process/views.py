@@ -3380,7 +3380,7 @@ class StageBatchStatusView(APIView):
             #     executions_data.append(
             #         {
             #             "execution_id": execution.id,
-            #             "equipment_id": equipment.id,
+            #             "equipment_id": equipment.id,                                                                                                                  
             #             "equipment_name": equipment.name,
             #             "equipment_code": equipment.code,
             #             "equipment_type": (

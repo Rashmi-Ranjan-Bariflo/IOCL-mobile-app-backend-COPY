@@ -870,6 +870,9 @@ class MotorOnView(APIView):
         serializer.is_valid(raise_exception=True)
 
         stage_id = serializer.validated_data.get("stage_id")
+        confirm_without_valve = serializer.validated_data.get(
+            "confirm_without_valve", False
+        )
 
         if not stage_id:
             return Response(
@@ -904,6 +907,10 @@ class MotorOnView(APIView):
                     },
                     status=status.HTTP_400_BAD_REQUEST,
                 )
+
+            # ---------------------------------
+            # CHECK MOTOR ALREADY ON
+            # ---------------------------------
 
             if config.current_state == "ON":
                 open_log = (
@@ -969,6 +976,41 @@ class MotorOnView(APIView):
                         },
                     },
                     status=status.HTTP_409_CONFLICT,
+                )
+
+            # ---------------------------------
+            # CHECK VALVE STATUS
+            # ---------------------------------
+
+            valve_configs = StageEquipmentConfig.objects.filter(
+                stage=stage,
+                equipment__equipment_type__name__icontains="valve",
+                is_active=True,
+            )
+
+            valve_is_open = valve_configs.filter(current_state="ON").exists()
+
+            # If valve is closed, ask user for confirmation
+            if not valve_is_open and not confirm_without_valve:
+                return Response(
+                    {
+                        "success": False,
+                        "confirmation_required": True,
+                        "message": (
+                            "The valve is currently closed. "
+                            "Do you want to turn ON the motor "
+                            "without opening the valve?"
+                        ),
+                        "data": {
+                            "equipment_id": equipment.id,
+                            "equipment_name": equipment.name,
+                            "stage_id": stage.id,
+                            "stage_name": stage.name,
+                            "valve_status": "CLOSED",
+                            "action": "ON",
+                        },
+                    },
+                    status=status.HTTP_200_OK,
                 )
 
             # ---------------------------------
@@ -1052,6 +1094,8 @@ class MotorOnView(APIView):
                         "name": stage.name,
                     },
                     "performed_by": request.user.id,
+                    "valve_status": ("OPEN" if valve_is_open else "CLOSED"),
+                    "started_without_valve": not valve_is_open,
                 },
             },
             status=status.HTTP_201_CREATED,
