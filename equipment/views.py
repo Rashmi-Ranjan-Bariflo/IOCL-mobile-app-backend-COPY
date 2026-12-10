@@ -1,3 +1,4 @@
+import json
 import logging
 from datetime import datetime, time, timedelta
 
@@ -838,9 +839,19 @@ class ValveOffView(APIView):
 
 
 class MotorOnView(APIView):
+
     permission_classes = [IsAuthenticated]
 
     def post(self, request, equipment_id):
+
+        import uuid
+
+        from django.core.cache import cache
+        from treatment_process.models import StageBatch
+
+        # ==================================================
+        # 1. GET EQUIPMENT
+        # ==================================================
 
         equipment = get_object_or_404(
             Equipment.objects.select_related("equipment_type"),
@@ -848,35 +859,49 @@ class MotorOnView(APIView):
         )
 
         if not equipment.equipment_type:
+
             return Response(
-                {"detail": "Equipment type is not configured."},
+                {
+                    "success": False,
+                    "detail": "Equipment type is not configured.",
+                },
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
         equipment_type = equipment.equipment_type.name.lower()
 
-        if "motor" not in equipment_type and "pump" not in equipment_type:
+        if (
+            "motor" not in equipment_type
+            and "pump" not in equipment_type
+        ):
+
             return Response(
                 {
-                    "detail": (
-                        f"This equipment is not a Motor/Pump. "
-                        f"Current type: {equipment.equipment_type.name}"
-                    )
+                    "success": False,
+                    "detail": "This equipment is not a Motor/Pump.",
                 },
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        serializer = EquipmentOnOffSerializer(data=request.data)
+        # ==================================================
+        # 2. VALIDATE REQUEST
+        # ==================================================
+
+        serializer = EquipmentOnOffSerializer(
+            data=request.data
+        )
+
         serializer.is_valid(raise_exception=True)
 
         stage_id = serializer.validated_data.get("stage_id")
-        confirm_without_valve = serializer.validated_data.get(
-            "confirm_without_valve", False
-        )
 
         if not stage_id:
+
             return Response(
-                {"detail": "stage_id is required for Motor ON."},
+                {
+                    "success": False,
+                    "detail": "stage_id is required.",
+                },
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
@@ -885,73 +910,128 @@ class MotorOnView(APIView):
             id=stage_id,
         )
 
-        with transaction.atomic():
+        # ==================================================
+        # 3. VALIDATE ASSET AND CONTROLLER
+        # ==================================================
 
-            config, created = StageEquipmentConfig.objects.get_or_create(
-                equipment=equipment,
-                stage=stage,
-                defaults={
-                    "current_state": "OFF",
-                    "status": "ACTIVE",
-                    "is_active": True,
+        asset_id = str(
+            equipment.code or ""
+        ).strip()
+
+        controller_id = str(
+            stage.controller_id or ""
+        ).strip()
+
+        if not asset_id or not controller_id:
+
+            return Response(
+                {
+                    "success": False,
+                    "detail": (
+                        "Asset or controller ID is not configured."
+                    ),
                 },
+                status=status.HTTP_400_BAD_REQUEST,
             )
 
-            config = StageEquipmentConfig.objects.select_for_update().get(id=config.id)
+        controller_code = controller_id.casefold()
+
+        asset_code = asset_id.casefold()
+
+        command_topic = (
+            f"aquapod/test/{controller_id}/asset/set"
+        )
+
+        # ==================================================
+        # 4. PREPARE CACHE KEYS
+        # ==================================================
+
+        pending_key = (
+            f"mqtt_pending:"
+            f"{controller_code}:{asset_code}"
+        )
+
+        pending_off_key = (
+            f"mqtt_pending:"
+            f"{controller_code}:{asset_code}:OFF"
+        )
+
+        enable_ack_key = (
+            f"mqtt_ack:"
+            f"{controller_code}:ENABLE:{asset_code}"
+        )
+
+        on_ack_key = (
+            f"mqtt_ack:"
+            f"{controller_code}:ON:{asset_code}"
+        )
+
+        request_id = uuid.uuid4().hex
+
+        # ==================================================
+        # 5. VALIDATE EQUIPMENT CONFIGURATION
+        # ==================================================
+
+        with transaction.atomic():
+
+            config = (
+                StageEquipmentConfig.objects
+                .select_for_update()
+                .filter(
+                    equipment=equipment,
+                    stage=stage,
+                )
+                .first()
+            )
+
+            if not config:
+
+                return Response(
+                    {
+                        "success": False,
+                        "detail": (
+                            "Equipment configuration does not exist."
+                        ),
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
 
             if not config.is_active:
+
                 return Response(
                     {
                         "success": False,
-                        "detail": "This equipment configuration is inactive.",
+                        "detail": (
+                            "Equipment configuration is inactive."
+                        ),
                     },
                     status=status.HTTP_400_BAD_REQUEST,
                 )
 
-            # ---------------------------------
-            # CHECK MOTOR ALREADY ON
-            # ---------------------------------
-
-            if config.current_state == "ON":
-                open_log = (
-                    EquipmentManualExecution.objects.filter(
-                        equipment=equipment,
-                        stage=stage,
-                        action="ON",
-                        ended_at__isnull=True,
-                    )
-                    .order_by("-started_at", "-id")
-                    .first()
-                )
+            if config.status != "ACTIVE":
 
                 return Response(
                     {
                         "success": False,
-                        "detail": "Motor is already ON.",
+                        "detail": (
+                            f"Motor is unavailable due to "
+                            f"{config.status} status."
+                        ),
                         "data": {
                             "config_id": config.id,
-                            "log_id": open_log.id if open_log else None,
-                            "equipment_id": equipment.id,
-                            "equipment_name": equipment.name,
-                            "equipment_code": equipment.code,
-                            "action": "ON",
-                            "current_state": config.current_state,
-                            "stage": {
-                                "id": stage.id,
-                                "name": stage.name,
-                            },
-                            "started_at": (open_log.started_at if open_log else None),
+                            "status": config.status,
                         },
                     },
-                    status=status.HTTP_400_BAD_REQUEST,
+                    status=status.HTTP_409_CONFLICT,
                 )
 
-            # ---------------------------------
-            # CHECK EXISTING OPEN EXECUTION
-            # ---------------------------------
+            # ==============================================
+            # CHECK EXISTING MANUAL EXECUTION
+            # ==============================================
 
             existing_log = (
-                EquipmentManualExecution.objects.select_for_update()
+                EquipmentManualExecution.objects
+                .select_for_update()
                 .filter(
                     equipment=equipment,
                     stage=stage,
@@ -962,13 +1042,33 @@ class MotorOnView(APIView):
                 .first()
             )
 
+            if config.current_state == "ON":
+
+                return Response(
+                    {
+                        "success": False,
+                        "detail": "Motor is already ON.",
+                        "data": {
+                            "config_id": config.id,
+                            "log_id": (
+                                existing_log.id
+                                if existing_log
+                                else None
+                            ),
+                            "current_state": config.current_state,
+                        },
+                    },
+                    status=status.HTTP_409_CONFLICT,
+                )
+
             if existing_log:
+
                 return Response(
                     {
                         "success": False,
                         "detail": (
-                            "An unfinished manual execution record "
-                            "already exists for this motor."
+                            "An unfinished manual execution "
+                            "record already exists for this motor."
                         ),
                         "data": {
                             "log_id": existing_log.id,
@@ -978,129 +1078,938 @@ class MotorOnView(APIView):
                     status=status.HTTP_409_CONFLICT,
                 )
 
-            # ---------------------------------
-            # CHECK VALVE STATUS
-            # ---------------------------------
+            # ==============================================
+            # CHECK AUTOMATIC BATCH
+            # ==============================================
 
-            valve_configs = StageEquipmentConfig.objects.filter(
+            active_batch = StageBatch.objects.filter(
                 stage=stage,
-                equipment__equipment_type__name__icontains="valve",
-                is_active=True,
-            )
+                status__in=[
+                    "SENT",
+                    "PENDING",
+                    "RUNNING",
+                ],
+            ).exists()
 
-            valve_is_open = valve_configs.filter(current_state="ON").exists()
-
-            # If valve is closed, ask user for confirmation
-            if not valve_is_open and not confirm_without_valve:
-                return Response(
-                    {
-                        "success": False,
-                        "confirmation_required": True,
-                        "message": (
-                            "The valve is currently closed. "
-                            "Do you want to turn ON the motor "
-                            "without opening the valve?"
-                        ),
-                        "data": {
-                            "equipment_id": equipment.id,
-                            "equipment_name": equipment.name,
-                            "stage_id": stage.id,
-                            "stage_name": stage.name,
-                            "valve_status": "CLOSED",
-                            "action": "ON",
-                        },
-                    },
-                    status=status.HTTP_200_OK,
-                )
-
-            # ---------------------------------
-            # MQTT PUMP ON COMMAND THROUGH REDIS
-            # ---------------------------------
-
-            try:
-                subscriber_count = publish_mqtt_command(
-                    topic=topics.MQTT_PUMP_SET_TOPIC,
-                    payload="ON",
-                    qos=1,
-                )
-
-                if subscriber_count == 0:
-                    return Response(
-                        {
-                            "success": False,
-                            "detail": (
-                                "MQTT worker is not available " "to receive commands."
-                            ),
-                        },
-                        status=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    )
-
-            except Exception:
-                logger.exception("Failed to send Pump ON command through Redis.")
+            if active_batch:
 
                 return Response(
                     {
                         "success": False,
                         "detail": (
-                            "Unable to send equipment ON command through Redis."
+                            "Manual motor operation is unavailable "
+                            "while an automatic batch is active."
+                        ),
+                    },
+                    status=status.HTTP_409_CONFLICT,
+                )
+
+            # ==============================================
+            # 6. PREPARE PENDING COMMAND
+            # ==============================================
+
+            pending_data = {
+                "request_id": request_id,
+                "equipment_id": equipment.id,
+                "stage_id": stage.id,
+                "config_id": config.id,
+                "performed_by_id": request.user.id,
+                "controller_id": controller_id,
+                "asset_id": asset_id,
+                "command": "ON",
+                "command_status": "PENDING",
+                "phase": "ENABLE_PENDING",
+                "requested_at": timezone.now().isoformat(),
+                "enable_sent_at": None,
+                "enable_ack_received_at": None,
+                "on_sent_at": None,
+                "superseded_by_off": False,
+            }
+
+            try:
+
+                # Do not start while an OFF command
+                # is awaiting confirmation.
+
+                if cache.get(pending_off_key):
+
+                    return Response(
+                        {
+                            "success": False,
+                            "detail": (
+                                "An OFF command is pending "
+                                "confirmation."
+                            ),
+                        },
+                        status=status.HTTP_409_CONFLICT,
+                    )
+
+                registered = cache.add(
+                    pending_key,
+                    pending_data,
+                    timeout=120,
+                )
+
+                if not registered:
+
+                    existing_pending = cache.get(
+                        pending_key
+                    )
+
+                    existing_pending = (
+                        existing_pending
+                        if isinstance(existing_pending, dict)
+                        else {}
+                    )
+
+                    return Response(
+                        {
+                            "success": False,
+                            "detail": (
+                                "A motor command is already "
+                                "pending confirmation."
+                            ),
+                            "data": {
+                                "request_id": existing_pending.get(
+                                    "request_id"
+                                ),
+                                "command_status": existing_pending.get(
+                                    "command_status"
+                                ),
+                                "phase": existing_pending.get(
+                                    "phase"
+                                ),
+                                "requested_at": existing_pending.get(
+                                    "requested_at"
+                                ),
+                            },
+                        },
+                        status=status.HTTP_409_CONFLICT,
+                    )
+
+                cache.delete(enable_ack_key)
+
+                cache.delete(on_ack_key)
+
+            except Exception:
+
+                logger.exception(
+                    "Failed to prepare motor command | Asset: %s",
+                    asset_id,
+                )
+
+                return Response(
+                    {
+                        "success": False,
+                        "detail": (
+                            "Unable to prepare motor command."
                         ),
                     },
                     status=status.HTTP_503_SERVICE_UNAVAILABLE,
                 )
 
-            # ---------------------------------
-            # CREATE MANUAL EXECUTION RECORD
-            # ---------------------------------
+        # ==================================================
+        # 7. PREPARE ENABLE COMMAND
+        # ==================================================
 
-            now = timezone.now()
+        enable_payload = {
+            "asset_id": asset_id,
+            "command": "ENABLE",
+        }
 
-            log = EquipmentManualExecution.objects.create(
-                equipment=equipment,
-                stage=stage,
-                action="ON",
-                started_at=now,
-                performed_by=request.user,
+        # ==================================================
+        # 8. PUBLISH ENABLE COMMAND
+        # ==================================================
+
+        try:
+
+            with transaction.atomic():
+
+                config = (
+                    StageEquipmentConfig.objects
+                    .select_for_update()
+                    .get(id=config.id)
+                )
+
+                current_pending = cache.get(
+                    pending_key
+                )
+
+                if (
+                    not isinstance(current_pending, dict)
+                    or current_pending.get("request_id")
+                    != request_id
+                ):
+
+                    return Response(
+                        {
+                            "success": False,
+                            "detail": (
+                                "Pending ON command is no longer valid."
+                            ),
+                        },
+                        status=status.HTTP_409_CONFLICT,
+                    )
+
+                if (
+                    current_pending.get("superseded_by_off")
+                    or cache.get(pending_off_key)
+                    or not config.is_active
+                    or config.status != "ACTIVE"
+                    or config.current_state != "OFF"
+                ):
+
+                    self._release_pending(
+                        pending_key,
+                        request_id,
+                        config.id,
+                    )
+
+                    return Response(
+                        {
+                            "success": False,
+                            "detail": (
+                                "Motor start request was cancelled "
+                                "before ENABLE."
+                            ),
+                        },
+                        status=status.HTTP_409_CONFLICT,
+                    )
+
+                enable_sent_at = timezone.now()
+
+                current_pending.update(
+                    {
+                        "phase": "ENABLE_SENT",
+                        "enable_sent_at": (
+                            enable_sent_at.isoformat()
+                        ),
+                    }
+                )
+
+                cache.set(
+                    pending_key,
+                    current_pending,
+                    timeout=120,
+                )
+
+                subscriber_count = publish_mqtt_command(
+                    topic=command_topic,
+                    payload=json.dumps(enable_payload),
+                    qos=1,
+                )
+
+                if not subscriber_count:
+
+                    self._release_pending(
+                        pending_key,
+                        request_id,
+                        config.id,
+                    )
+
+                    return Response(
+                        {
+                            "success": False,
+                            "detail": (
+                                "MQTT worker is not available."
+                            ),
+                        },
+                        status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    )
+
+            logger.info(
+                "MOTOR ENABLE COMMAND QUEUED | "
+                "Asset: %s | Request ID: %s",
+                asset_id,
+                request_id,
             )
 
-            config.current_state = "ON"
-            config.save(
-                update_fields=[
-                    "current_state",
-                    "updated_at",
-                ]
+        except Exception:
+
+            logger.exception(
+                "ENABLE publish failed | Asset: %s",
+                asset_id,
             )
+
+            return Response(
+                {
+                    "success": False,
+                    "detail": (
+                        "ENABLE command delivery is uncertain."
+                    ),
+                    "data": {
+                        "request_id": request_id,
+                        "command_status": "UNKNOWN",
+                    },
+                },
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
+        # ==================================================
+        # 9. WAIT FOR ENABLE ACK
+        # ==================================================
+
+        enable_ack = self._wait_for_ack(
+            cache_key=enable_ack_key,
+            controller_id=controller_id,
+            asset_id=asset_id,
+            stage_id=stage.id,
+            command="ENABLE",
+            sent_at=enable_sent_at,
+            timeout_seconds=3,
+        )
+
+        if not enable_ack:
+
+            return Response(
+                {
+                    "success": False,
+                    "detail": (
+                        "ENABLE ACK was not received. "
+                        "ON command was not sent."
+                    ),
+                    "data": {
+                        "request_id": request_id,
+                        "command_status": "UNKNOWN",
+                    },
+                },
+                status=status.HTTP_504_GATEWAY_TIMEOUT,
+            )
+
+        # ==================================================
+        # 10. HANDLE REJECTED ENABLE ACK
+        # ==================================================
+
+        if not enable_ack.get("accepted"):
+
+            self._release_pending(
+                pending_key,
+                request_id,
+                config.id,
+            )
+
+            return Response(
+                {
+                    "success": False,
+                    "detail": (
+                        "Controller rejected ENABLE command."
+                    ),
+                    "data": enable_ack,
+                },
+                status=status.HTTP_409_CONFLICT,
+            )
+
+        logger.info(
+            "ENABLE ACK ACCEPTED | "
+            "Asset: %s | Request ID: %s",
+            asset_id,
+            request_id,
+        )
+
+        # ==================================================
+        # 11. RECHECK CONFIGURATION BEFORE ON
+        # ==================================================
+
+        try:
+
+            with transaction.atomic():
+
+                config = (
+                    StageEquipmentConfig.objects
+                    .select_for_update()
+                    .get(id=config.id)
+                )
+
+                current_pending = cache.get(
+                    pending_key
+                )
+
+                if (
+                    not isinstance(current_pending, dict)
+                    or current_pending.get("request_id")
+                    != request_id
+                ):
+
+                    return Response(
+                        {
+                            "success": False,
+                            "detail": (
+                                "Pending ON command is no longer valid."
+                            ),
+                        },
+                        status=status.HTTP_409_CONFLICT,
+                    )
+
+                off_pending = cache.get(
+                    pending_off_key
+                )
+
+                active_batch = StageBatch.objects.filter(
+                    stage=stage,
+                    status__in=[
+                        "SENT",
+                        "PENDING",
+                        "RUNNING",
+                    ],
+                ).exists()
+
+                open_execution = (
+                    EquipmentManualExecution.objects.filter(
+                        equipment=equipment,
+                        stage=stage,
+                        action="ON",
+                        ended_at__isnull=True,
+                    ).exists()
+                )
+
+                if (
+                    not config.is_active
+                    or config.status != "ACTIVE"
+                    or config.current_state != "OFF"
+                    or off_pending
+                    or active_batch
+                    or open_execution
+                    or current_pending.get("superseded_by_off")
+                ):
+
+                    self._release_pending(
+                        pending_key,
+                        request_id,
+                        config.id,
+                    )
+
+                    return Response(
+                        {
+                            "success": False,
+                            "detail": (
+                                "Equipment conditions changed "
+                                "during ENABLE processing. "
+                                "ON command was not sent."
+                            ),
+                        },
+                        status=status.HTTP_409_CONFLICT,
+                    )
+
+                # ==========================================
+                # 12. PREPARE ON COMMAND
+                # ==========================================
+
+                cache.delete(on_ack_key)
+
+                on_sent_at = timezone.now()
+
+                current_pending.update(
+                    {
+                        "phase": "ON_SENT",
+                        "command_status": "PENDING",
+                        "enable_ack_received_at": (
+                            enable_ack.get("received_at")
+                        ),
+                        "enable_ack_event_log_id": (
+                            enable_ack.get("event_log_id")
+                        ),
+                        "on_sent_at": (
+                            on_sent_at.isoformat()
+                        ),
+                    }
+                )
+
+                cache.set(
+                    pending_key,
+                    current_pending,
+                    timeout=120,
+                )
+
+                # ==========================================
+                # 13. PUBLISH ON COMMAND
+                # ==========================================
+
+                on_payload = {
+                    "asset_id": asset_id,
+                    "command": "ON",
+                }
+
+                subscriber_count = publish_mqtt_command(
+                    topic=command_topic,
+                    payload=json.dumps(on_payload),
+                    qos=1,
+                )
+
+                if not subscriber_count:
+
+                    self._release_pending(
+                        pending_key,
+                        request_id,
+                        config.id,
+                    )
+
+                    return Response(
+                        {
+                            "success": False,
+                            "detail": (
+                                "MQTT worker unavailable for ON."
+                            ),
+                        },
+                        status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    )
+
+            logger.info(
+                "MOTOR ON COMMAND QUEUED | "
+                "Asset: %s | Request ID: %s",
+                asset_id,
+                request_id,
+            )
+
+        except Exception:
+
+            logger.exception(
+                "ON command processing failed | Asset: %s",
+                asset_id,
+            )
+
+            return Response(
+                {
+                    "success": False,
+                    "detail": (
+                        "ON command delivery is uncertain."
+                    ),
+                    "data": {
+                        "request_id": request_id,
+                        "command_status": "UNKNOWN",
+                    },
+                },
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
+        # ==================================================
+        # 14. WAIT FOR ON ACK
+        # ==================================================
+
+        on_ack = self._wait_for_ack(
+            cache_key=on_ack_key,
+            controller_id=controller_id,
+            asset_id=asset_id,
+            stage_id=stage.id,
+            command="ON",
+            sent_at=on_sent_at,
+            timeout_seconds=5,
+        )
+
+        if not on_ack:
+
+            return Response(
+                {
+                    "success": False,
+                    "detail": (
+                        "ON command was sent, but controller "
+                        "acknowledgement was not received."
+                    ),
+                    "data": {
+                        "request_id": request_id,
+                        "config_id": config.id,
+                        "command_status": "UNKNOWN",
+                        "on_command_acknowledged": False,
+                        "physical_state_confirmed": False,
+                    },
+                },
+                status=status.HTTP_504_GATEWAY_TIMEOUT,
+            )
+
+        # ==================================================
+        # 15. HANDLE REJECTED ON ACK
+        # ==================================================
+
+        if not on_ack.get("accepted"):
+
+            self._release_pending(
+                pending_key,
+                request_id,
+                config.id,
+            )
+
+            return Response(
+                {
+                    "success": False,
+                    "detail": (
+                        "Controller rejected ON command."
+                    ),
+                    "data": on_ack,
+                },
+                status=status.HTTP_409_CONFLICT,
+            )
+
+        # ==================================================
+        # 16. RECORD ACCEPTED ON ACK
+        # ==================================================
+
+        superseded = False
+
+        try:
+
+            with transaction.atomic():
+
+                config = (
+                    StageEquipmentConfig.objects
+                    .select_for_update()
+                    .get(id=config.id)
+                )
+
+                current_pending = cache.get(
+                    pending_key
+                )
+
+                # Update only the matching pending request.
+                # Do not recreate a finalized request.
+
+                if (
+                    isinstance(current_pending, dict)
+                    and current_pending.get("request_id")
+                    == request_id
+                ):
+
+                    superseded = bool(
+                        current_pending.get("superseded_by_off")
+                        or cache.get(pending_off_key)
+                    )
+
+                    current_pending.update(
+                        {
+                            "phase": (
+                                "ON_SUPERSEDED"
+                                if superseded
+                                else "ON_ACKNOWLEDGED"
+                            ),
+                            "command_status": (
+                                "SUPERSEDED"
+                                if superseded
+                                else "ACKNOWLEDGED"
+                            ),
+                            "ack_status": on_ack.get(
+                                "status"
+                            ),
+                            "ack_reason": on_ack.get(
+                                "reason"
+                            ),
+                            "ack_timestamp": on_ack.get(
+                                "timestamp"
+                            ),
+                            "ack_received_at": on_ack.get(
+                                "received_at"
+                            ),
+                            "ack_received_timestamp": on_ack.get(
+                                "received_timestamp"
+                            ),
+                            "ack_event_log_id": on_ack.get(
+                                "event_log_id"
+                            ),
+                        }
+                    )
+
+                    cache.set(
+                        pending_key,
+                        current_pending,
+                        timeout=120,
+                    )
+
+                elif cache.get(pending_off_key):
+
+                    superseded = True
+
+        except Exception:
+
+            logger.exception(
+                "Failed to record acknowledged ON | "
+                "Asset: %s | Request ID: %s",
+                asset_id,
+                request_id,
+            )
+
+            return Response(
+                {
+                    "success": False,
+                    "detail": (
+                        "Controller acknowledged ON, but "
+                        "backend tracking could not be updated."
+                    ),
+                    "data": {
+                        "request_id": request_id,
+                        "command_status": "ACKNOWLEDGED",
+                        "on_command_acknowledged": True,
+                        "physical_state_confirmed": False,
+                    },
+                },
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
+        # ==================================================
+        # 17. REFRESH DATABASE CONFIGURATION
+        # ==================================================
+
+        config.refresh_from_db()
+
+        logger.info(
+            "MOTOR ON ACK ACCEPTED | "
+            "Config: %s | Asset: %s | "
+            "User: %s | Request ID: %s",
+            config.id,
+            asset_id,
+            request.user.id,
+            request_id,
+        )
+
+        # ==================================================
+        # 18. HANDLE SUPERSEDED ON REQUEST
+        # ==================================================
+
+        if superseded:
+
+            return Response(
+                {
+                    "success": False,
+                    "detail": (
+                        "ON was acknowledged, but an OFF "
+                        "request has superseded this command."
+                    ),
+                    "data": {
+                        "request_id": request_id,
+                        "config_id": config.id,
+                        "command_status": "SUPERSEDED",
+                        "current_state": config.current_state,
+                        "on_command_acknowledged": True,
+                        "physical_state_confirmed": False,
+                    },
+                },
+                status=status.HTTP_409_CONFLICT,
+            )
+
+        # ==================================================
+        # 19. RETURN ACKNOWLEDGED RESPONSE
+        # ==================================================
+        #
+        # Physical equipment state and manual execution
+        # records are updated by confirmed STATUS processing.
+        #
+        # ==================================================
 
         return Response(
             {
                 "success": True,
-                "message": "Motor ON command sent successfully.",
+                "message": (
+                    "Motor ON command acknowledged "
+                    "by the controller."
+                ),
                 "data": {
+                    "request_id": request_id,
                     "config_id": config.id,
-                    "log_id": log.id,
+                    "log_id": None,
                     "equipment": {
                         "id": equipment.id,
                         "name": equipment.name,
                         "code": equipment.code,
-                        "equipment_type": equipment.equipment_type.name,
+                        "equipment_type": (
+                            equipment.equipment_type.name
+                        ),
                     },
                     "action": "ON",
                     "current_state": config.current_state,
                     "status": config.status,
-                    "started_at": log.started_at,
-                    "ended_at": log.ended_at,
-                    "duration_seconds": log.duration_seconds,
+                    "command_status": "ACKNOWLEDGED",
+                    "enable_ack_status": enable_ack.get(
+                        "status"
+                    ),
+                    "on_ack_status": on_ack.get(
+                        "status"
+                    ),
+                    "on_command_acknowledged": True,
+                    "physical_state_confirmed": False,
                     "stage": {
                         "id": stage.id,
                         "name": stage.name,
                     },
                     "performed_by": request.user.id,
-                    "valve_status": ("OPEN" if valve_is_open else "CLOSED"),
-                    "started_without_valve": not valve_is_open,
+                    "commands_sent": [
+                        "ENABLE",
+                        "ON",
+                    ],
+                    "controller_timestamp": on_ack.get(
+                        "timestamp"
+                    ),
+                    "ack_received_at": on_ack.get(
+                        "received_at"
+                    ),
                 },
             },
-            status=status.HTTP_201_CREATED,
+            status=status.HTTP_202_ACCEPTED,
         )
 
+    # ======================================================
+    # WAIT FOR CONTROLLER ACK
+    # ======================================================
+
+    def _wait_for_ack(
+        self,
+        cache_key,
+        controller_id,
+        asset_id,
+        stage_id,
+        command,
+        sent_at,
+        timeout_seconds=5,
+    ):
+
+        import time
+
+        from django.core.cache import cache
+        from django.utils.dateparse import parse_datetime
+
+        deadline = (
+            time.monotonic() + timeout_seconds
+        )
+
+        while time.monotonic() < deadline:
+
+            try:
+
+                ack_data = cache.get(
+                    cache_key
+                )
+
+            except Exception:
+
+                logger.exception(
+                    "ACK cache read failed | "
+                    "Controller: %s | Asset: %s",
+                    controller_id,
+                    asset_id,
+                )
+
+                return None
+
+            if isinstance(ack_data, dict):
+
+                ack_controller = str(
+                    ack_data.get("controller_id") or ""
+                ).strip().casefold()
+
+                ack_asset = str(
+                    ack_data.get("asset_id") or ""
+                ).strip().casefold()
+
+                ack_command = str(
+                    ack_data.get("command") or ""
+                ).strip().upper()
+
+                ack_received_at = None
+
+                try:
+
+                    received_value = ack_data.get(
+                        "received_at"
+                    )
+
+                    if received_value:
+
+                        ack_received_at = parse_datetime(
+                            received_value
+                        )
+
+                except (TypeError, ValueError):
+
+                    ack_received_at = None
+
+                if (
+                    ack_controller == controller_id.casefold()
+                    and ack_asset == asset_id.casefold()
+                    and ack_data.get("stage_id") == stage_id
+                    and ack_command == command.upper()
+                    and ack_received_at is not None
+                    and timezone.is_aware(ack_received_at)
+                    and ack_received_at >= sent_at
+                ):
+
+                    logger.info(
+                        "%s ACK RECEIVED | "
+                        "Controller: %s | "
+                        "Asset: %s | "
+                        "Status: %s",
+                        command,
+                        controller_id,
+                        asset_id,
+                        ack_data.get("status"),
+                    )
+
+                    return ack_data
+
+            time.sleep(0.1)
+
+        logger.warning(
+            "%s ACK TIMEOUT | Controller: %s | Asset: %s",
+            command,
+            controller_id,
+            asset_id,
+        )
+
+        return None
+
+    # ======================================================
+    # RELEASE MATCHING PENDING COMMAND
+    # ======================================================
+
+    def _release_pending(
+        self,
+        pending_key,
+        request_id,
+        config_id,
+    ):
+
+        from django.core.cache import cache
+
+        try:
+
+            with transaction.atomic():
+
+                config = (
+                    StageEquipmentConfig.objects
+                    .select_for_update()
+                    .filter(id=config_id)
+                    .first()
+                )
+
+                if not config:
+
+                    return False
+
+                pending = cache.get(
+                    pending_key
+                )
+
+                if (
+                    isinstance(pending, dict)
+                    and pending.get("request_id")
+                    == request_id
+                ):
+
+                    cache.delete(
+                        pending_key
+                    )
+
+                    logger.info(
+                        "PENDING COMMAND RELEASED | "
+                        "Request ID: %s",
+                        request_id,
+                    )
+
+                    return True
+
+        except Exception:
+
+            logger.exception(
+                "Failed to release pending command | "
+                "Request ID: %s",
+                request_id,
+            )
+
+        return False
 
 # ==========================================================
 #                   MOTOR OFF VIEW
@@ -1108,39 +2017,66 @@ class MotorOnView(APIView):
 
 
 class MotorOffView(APIView):
+
     permission_classes = [IsAuthenticated]
 
     def post(self, request, equipment_id):
+
+        import uuid
+        from django.core.cache import cache
+
+        # ==================================================
+        # 1. GET EQUIPMENT
+        # ==================================================
 
         equipment = get_object_or_404(
             Equipment.objects.select_related("equipment_type"),
             id=equipment_id,
         )
 
+        # ==================================================
+        # 2. VALIDATE EQUIPMENT TYPE
+        # ==================================================
+
         if not equipment.equipment_type:
+
             return Response(
-                {"detail": "Equipment type is not configured."},
+                {
+                    "success": False,
+                    "detail": "Equipment type is not configured.",
+                },
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
         equipment_type = equipment.equipment_type.name.lower()
 
         if "motor" not in equipment_type and "pump" not in equipment_type:
+
             return Response(
                 {
-                    "detail": (
-                        f"This equipment is not a Motor/Pump. "
-                        f"Current type: {equipment.equipment_type.name}"
-                    )
+                    "success": False,
+                    "detail": "This equipment is not a Motor/Pump.",
                 },
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        stage_id = request.data.get("stage_id")
+        # ==================================================
+        # 3. VALIDATE REQUEST
+        # ==================================================
+
+        serializer = EquipmentOnOffSerializer(data=request.data)
+
+        serializer.is_valid(raise_exception=True)
+
+        stage_id = serializer.validated_data.get("stage_id")
 
         if not stage_id:
+
             return Response(
-                {"detail": "stage_id is required for Motor OFF."},
+                {
+                    "success": False,
+                    "detail": "stage_id is required for Motor OFF.",
+                },
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
@@ -1149,159 +2085,503 @@ class MotorOffView(APIView):
             id=stage_id,
         )
 
-        with transaction.atomic():
+        # ==================================================
+        # 4. VALIDATE ASSET AND CONTROLLER
+        # ==================================================
 
-            config = (
-                StageEquipmentConfig.objects.select_for_update()
-                .filter(
-                    equipment=equipment,
-                    stage=stage,
-                    is_active=True,
-                )
-                .first()
+        asset_id = str(equipment.code or "").strip()
+
+        controller_id = str(stage.controller_id or "").strip()
+
+        if not asset_id or not controller_id:
+
+            return Response(
+                {
+                    "success": False,
+                    "detail": ("Asset or controller ID is not configured."),
+                },
+                status=status.HTTP_400_BAD_REQUEST,
             )
 
-            if not config:
-                return Response(
-                    {
-                        "success": False,
-                        "detail": (
-                            "StageEquipmentConfig does not exist "
-                            "for this motor and stage."
-                        ),
-                    },
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
+        controller_code = controller_id.casefold()
 
-            if config.current_state == "OFF":
-                return Response(
-                    {
-                        "success": False,
-                        "detail": "Motor is already OFF.",
-                        "data": {
-                            "config_id": config.id,
-                            "equipment_id": equipment.id,
-                            "stage_id": stage.id,
-                            "current_state": config.current_state,
-                            "status": config.status,
-                        },
-                    },
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
+        asset_code = asset_id.casefold()
 
-            # ---------------------------------
-            # GET EXISTING OPEN ON RECORD
-            # ---------------------------------
+        command_topic = f"aquapod/test/{controller_id}/asset/set"
 
-            open_log = (
-                EquipmentManualExecution.objects.select_for_update()
-                .filter(
-                    equipment=equipment,
-                    stage=stage,
-                    action="ON",
-                    ended_at__isnull=True,
-                )
-                .order_by("-started_at", "-id")
-                .first()
+        # ==================================================
+        # 5. GET EQUIPMENT CONFIGURATION
+        # ==================================================
+
+        config = StageEquipmentConfig.objects.filter(
+            equipment=equipment,
+            stage=stage,
+        ).first()
+
+        if not config:
+
+            return Response(
+                {
+                    "success": False,
+                    "detail": (
+                        "StageEquipmentConfig does not exist "
+                        "for this motor and stage."
+                    ),
+                },
+                status=status.HTTP_400_BAD_REQUEST,
             )
 
-            if not open_log:
-                return Response(
-                    {
-                        "success": False,
-                        "detail": (
-                            "No active ON execution record found " "for this motor."
-                        ),
-                    },
-                    status=status.HTTP_400_BAD_REQUEST,
+        # IMPORTANT:
+        #
+        # Do not reject OFF because:
+        #
+        # - Database current_state is already OFF.
+        # - Equipment status is INACTIVE.
+        # - Equipment status is FAULT.
+        # - Equipment status is MAINTENANCE.
+        # - An ON command is pending.
+        #
+        # A stop request must remain available.
+
+        # ==================================================
+        # 6. PREPARE CACHE KEYS
+        # ==================================================
+
+        pending_on_key = f"mqtt_pending:" f"{controller_code}:{asset_code}"
+
+        pending_off_key = f"mqtt_pending:" f"{controller_code}:{asset_code}:OFF"
+
+        off_ack_key = f"mqtt_ack:" f"{controller_code}:OFF:{asset_code}"
+
+        request_id = uuid.uuid4().hex
+
+        requested_at = timezone.now()
+
+        open_log = None
+
+        off_sent_at = None
+
+        cache_available = True
+
+        subscriber_count = None
+
+        # ==================================================
+        # 7. PREPARE OFF PAYLOAD
+        # ==================================================
+
+        off_payload = {
+            "asset_id": asset_id,
+            "command": "OFF",
+        }
+
+        # ==================================================
+        # 8. REGISTER AND PUBLISH OFF COMMAND
+        # ==================================================
+
+        try:
+
+            with transaction.atomic():
+
+                config = StageEquipmentConfig.objects.select_for_update().get(
+                    id=config.id
                 )
 
-            # ---------------------------------
-            # MQTT PUMP OFF COMMAND THROUGH REDIS
-            # ---------------------------------
+                # ==========================================
+                # GET EXISTING MANUAL EXECUTION
+                # ==========================================
 
-            try:
+                open_log = (
+                    EquipmentManualExecution.objects.select_for_update()
+                    .filter(
+                        equipment=equipment,
+                        stage=stage,
+                        action="ON",
+                        ended_at__isnull=True,
+                    )
+                    .order_by("-started_at", "-id")
+                    .first()
+                )
+
+                pending_data = {
+                    "request_id": request_id,
+                    "equipment_id": equipment.id,
+                    "stage_id": stage.id,
+                    "config_id": config.id,
+                    "log_id": (open_log.id if open_log else None),
+                    "performed_by_id": request.user.id,
+                    "controller_id": controller_id,
+                    "asset_id": asset_id,
+                    "command": "OFF",
+                    "command_status": "PENDING",
+                    "phase": "OFF_PENDING",
+                    "requested_at": (requested_at.isoformat()),
+                    "off_sent_at": None,
+                    "ack_received_at": None,
+                }
+
+                # ==========================================
+                # REGISTER PENDING OFF COMMAND
+                # ==========================================
+
+                try:
+
+                    cache.delete(off_ack_key)
+
+                    cache.set(
+                        pending_off_key,
+                        pending_data,
+                        timeout=120,
+                    )
+
+                    # ======================================
+                    # MARK EXISTING ON REQUEST SUPERSEDED
+                    # ======================================
+
+                    pending_on = cache.get(pending_on_key)
+
+                    if isinstance(pending_on, dict):
+
+                        pending_on.update(
+                            {
+                                "superseded_by_off": True,
+                                "superseded_by_request_id": (request_id),
+                                "superseded_at": (requested_at.isoformat()),
+                            }
+                        )
+
+                        cache.set(
+                            pending_on_key,
+                            pending_on,
+                            timeout=120,
+                        )
+
+                        logger.info(
+                            "PENDING ON SUPERSEDED BY OFF | "
+                            "Asset: %s | ON Request: %s | "
+                            "OFF Request: %s",
+                            asset_id,
+                            pending_on.get("request_id"),
+                            request_id,
+                        )
+
+                    # ======================================
+                    # RECORD OFF DISPATCH TIME
+                    # ======================================
+
+                    off_sent_at = timezone.now()
+
+                    pending_data.update(
+                        {
+                            "phase": "OFF_SENT",
+                            "off_sent_at": (off_sent_at.isoformat()),
+                        }
+                    )
+
+                    cache.set(
+                        pending_off_key,
+                        pending_data,
+                        timeout=120,
+                    )
+
+                except Exception:
+
+                    cache_available = False
+
+                    logger.exception(
+                        "Failed to prepare OFF tracking | "
+                        "Asset: %s | Request ID: %s",
+                        asset_id,
+                        request_id,
+                    )
+
+                    # Cache failure must not prevent
+                    # attempting a motor stop.
+
+                # ==========================================
+                # PUBLISH OFF COMMAND
+                # ==========================================
+
+                if off_sent_at is None:
+
+                    off_sent_at = timezone.now()
+
                 subscriber_count = publish_mqtt_command(
-                    topic=topics.MQTT_PUMP_SET_TOPIC,
-                    payload="OFF",
+                    topic=command_topic,
+                    payload=json.dumps(off_payload),
                     qos=1,
                 )
 
-                if subscriber_count == 0:
-                    return Response(
-                        {
-                            "success": False,
-                            "detail": (
-                                "MQTT worker is not available " "to receive commands."
-                            ),
-                        },
-                        status=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    )
+        except Exception:
 
-            except Exception:
-                logger.exception("Failed to send Pump OFF command through Redis.")
+            logger.exception(
+                "OFF command processing failed | " "Asset: %s | Request ID: %s",
+                asset_id,
+                request_id,
+            )
 
-                return Response(
-                    {
-                        "success": False,
-                        "detail": (
-                            "Unable to send equipment OFF command through Redis."
-                        ),
+            return Response(
+                {
+                    "success": False,
+                    "detail": (
+                        "OFF command delivery is uncertain. "
+                        "Verify the physical equipment state."
+                    ),
+                    "data": {
+                        "request_id": request_id,
+                        "config_id": config.id,
+                        "command_status": "UNKNOWN",
+                        "physical_state_confirmed": False,
                     },
-                    status=status.HTTP_503_SERVICE_UNAVAILABLE,
-                )
-
-            # ---------------------------------
-            # UPDATE SAME MANUAL EXECUTION RECORD
-            # ---------------------------------
-
-            now = timezone.now()
-
-            duration = max(
-                0,
-                int((now - open_log.started_at).total_seconds()),
+                },
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
             )
 
-            open_log.ended_at = now
-            open_log.duration_seconds = duration
+        # ==================================================
+        # 9. CHECK MQTT WORKER AVAILABILITY
+        # ==================================================
 
-            open_log.save(
-                update_fields=[
-                    "ended_at",
-                    "duration_seconds",
-                ]
+        if not subscriber_count:
+
+            logger.error(
+                "MOTOR OFF FAILED | " "Asset: %s | MQTT worker unavailable",
+                asset_id,
             )
 
-            config.current_state = "OFF"
-            config.save(
-                update_fields=[
-                    "current_state",
-                    "updated_at",
-                ]
+            self._update_pending_off(
+                pending_off_key=pending_off_key,
+                request_id=request_id,
+                config_id=config.id,
+                updates={
+                    "command_status": "NOT_DISPATCHED",
+                    "phase": "OFF_NOT_DISPATCHED",
+                },
             )
+
+            return Response(
+                {
+                    "success": False,
+                    "detail": (
+                        "MQTT worker is not available " "to receive OFF command."
+                    ),
+                    "data": {
+                        "request_id": request_id,
+                        "config_id": config.id,
+                        "command_status": "NOT_DISPATCHED",
+                        "physical_state_confirmed": False,
+                    },
+                },
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
+        logger.info(
+            "MOTOR OFF COMMAND QUEUED | "
+            "Equipment: %s | Asset: %s | "
+            "Topic: %s | Request ID: %s",
+            equipment.id,
+            asset_id,
+            command_topic,
+            request_id,
+        )
+
+        # ==================================================
+        # 10. WAIT FOR OFF ACK
+        # ==================================================
+
+        off_ack = None
+
+        if cache_available:
+
+            off_ack = self._wait_for_off_ack(
+                cache_key=off_ack_key,
+                controller_id=controller_id,
+                asset_id=asset_id,
+                stage_id=stage.id,
+                sent_at=off_sent_at,
+                timeout_seconds=5,
+            )
+
+        # ==================================================
+        # 11. HANDLE ACK TIMEOUT
+        # ==================================================
+
+        if not off_ack:
+
+            self._update_pending_off(
+                pending_off_key=pending_off_key,
+                request_id=request_id,
+                config_id=config.id,
+                updates={
+                    "command_status": "UNKNOWN",
+                    "phase": "OFF_ACK_TIMEOUT",
+                },
+            )
+
+            logger.warning(
+                "OFF ACK NOT VERIFIED | "
+                "Controller: %s | Asset: %s | "
+                "Request ID: %s",
+                controller_id,
+                asset_id,
+                request_id,
+            )
+
+            return Response(
+                {
+                    "success": False,
+                    "detail": (
+                        "OFF command was queued, but the "
+                        "controller acknowledgement "
+                        "could not be verified."
+                    ),
+                    "data": {
+                        "request_id": request_id,
+                        "config_id": config.id,
+                        "log_id": (open_log.id if open_log else None),
+                        "equipment_id": equipment.id,
+                        "equipment_code": asset_id,
+                        "action": "OFF",
+                        "command_status": "UNKNOWN",
+                        "off_command_acknowledged": False,
+                        "physical_state_confirmed": False,
+                    },
+                },
+                status=status.HTTP_504_GATEWAY_TIMEOUT,
+            )
+
+        # ==================================================
+        # 12. HANDLE REJECTED OFF ACK
+        # ==================================================
+
+        if not off_ack.get("accepted"):
+
+            self._update_pending_off(
+                pending_off_key=pending_off_key,
+                request_id=request_id,
+                config_id=config.id,
+                updates={
+                    "command_status": "REJECTED",
+                    "phase": "OFF_REJECTED",
+                    "ack_status": off_ack.get("status"),
+                    "ack_reason": off_ack.get("reason"),
+                    "ack_timestamp": off_ack.get("timestamp"),
+                    "ack_received_at": off_ack.get("received_at"),
+                    "ack_event_log_id": off_ack.get("event_log_id"),
+                },
+            )
+
+            logger.warning(
+                "MOTOR OFF REJECTED | " "Controller: %s | Asset: %s | Reason: %s",
+                controller_id,
+                asset_id,
+                off_ack.get("reason"),
+            )
+
+            return Response(
+                {
+                    "success": False,
+                    "detail": "Controller rejected OFF command.",
+                    "data": {
+                        "request_id": request_id,
+                        "config_id": config.id,
+                        "equipment_id": equipment.id,
+                        "equipment_code": asset_id,
+                        "action": "OFF",
+                        "command_status": "REJECTED",
+                        "ack_status": off_ack.get("status"),
+                        "reason": off_ack.get("reason"),
+                        "off_command_acknowledged": True,
+                        "physical_state_confirmed": False,
+                    },
+                },
+                status=status.HTTP_409_CONFLICT,
+            )
+
+        # ==================================================
+        # 13. RECORD ACCEPTED OFF ACK
+        # ==================================================
+
+        tracking_updated = self._update_pending_off(
+            pending_off_key=pending_off_key,
+            request_id=request_id,
+            config_id=config.id,
+            updates={
+                "phase": "OFF_ACKNOWLEDGED",
+                "command_status": "ACKNOWLEDGED",
+                "ack_status": off_ack.get("status"),
+                "ack_reason": off_ack.get("reason"),
+                "ack_timestamp": off_ack.get("timestamp"),
+                "ack_received_at": off_ack.get("received_at"),
+                "ack_received_timestamp": off_ack.get("received_timestamp"),
+                "ack_event_log_id": off_ack.get("event_log_id"),
+            },
+        )
+
+        # ==================================================
+        # 14. REFRESH DATABASE RECORDS
+        # ==================================================
+
+        config.refresh_from_db()
+
+        if open_log:
+
+            open_log.refresh_from_db()
+
+        logger.info(
+            "MOTOR OFF ACK ACCEPTED | "
+            "Config: %s | Asset: %s | "
+            "Status: %s | Request ID: %s",
+            config.id,
+            asset_id,
+            off_ack.get("status"),
+            request_id,
+        )
+
+        # ==================================================
+        # 15. RETURN ACKNOWLEDGED RESPONSE
+        # ==================================================
+        #
+        # The STATUS handler is responsible for:
+        #
+        # StageEquipmentConfig.current_state
+        # StageEquipmentConfig.end_time
+        # EquipmentManualExecution.ended_at
+        # EquipmentManualExecution.duration_seconds
+        #
+        # ACK acceptance is not physical confirmation.
+        #
+        # ==================================================
 
         return Response(
             {
                 "success": True,
-                "message": (
-                    "Motor OFF command sent successfully. "
-                    "Existing execution record updated."
-                ),
+                "message": ("Motor OFF command acknowledged " "by the controller."),
                 "data": {
+                    "request_id": request_id,
                     "config_id": config.id,
-                    "log_id": open_log.id,
+                    "log_id": (open_log.id if open_log else None),
                     "equipment": {
                         "id": equipment.id,
                         "name": equipment.name,
                         "code": equipment.code,
-                        "equipment_type": equipment.equipment_type.name,
+                        "equipment_type": (equipment.equipment_type.name),
                     },
                     "action": "OFF",
+                    "command_sent": "OFF",
+                    "command_status": "ACKNOWLEDGED",
+                    "off_command_acknowledged": True,
+                    "physical_state_confirmed": False,
+                    "tracking_updated": tracking_updated,
+                    "off_ack_status": off_ack.get("status"),
+                    "ack_reason": off_ack.get("reason"),
+                    "controller_timestamp": off_ack.get("timestamp"),
+                    "ack_received_at": off_ack.get("received_at"),
                     "current_state": config.current_state,
                     "status": config.status,
-                    "started_at": open_log.started_at,
-                    "ended_at": open_log.ended_at,
-                    "duration_seconds": open_log.duration_seconds,
+                    "started_at": (open_log.started_at if open_log else None),
+                    "ended_at": (open_log.ended_at if open_log else None),
+                    "duration_seconds": (
+                        open_log.duration_seconds if open_log else None
+                    ),
                     "stage": {
                         "id": stage.id,
                         "name": stage.name,
@@ -1309,8 +2589,166 @@ class MotorOffView(APIView):
                     "performed_by": request.user.id,
                 },
             },
-            status=status.HTTP_200_OK,
+            status=status.HTTP_202_ACCEPTED,
         )
+
+    # ======================================================
+    # WAIT FOR OFF ACK
+    # ======================================================
+
+    def _wait_for_off_ack(
+        self,
+        cache_key,
+        controller_id,
+        asset_id,
+        stage_id,
+        sent_at,
+        timeout_seconds=5,
+    ):
+
+        import time
+
+        from django.core.cache import cache
+        from django.utils.dateparse import parse_datetime
+
+        deadline = time.monotonic() + timeout_seconds
+
+        while time.monotonic() < deadline:
+
+            try:
+
+                ack_data = cache.get(cache_key)
+
+            except Exception:
+
+                logger.exception(
+                    "OFF ACK cache read failed | " "Controller: %s | Asset: %s",
+                    controller_id,
+                    asset_id,
+                )
+
+                return None
+
+            if isinstance(ack_data, dict):
+
+                ack_controller = (
+                    str(ack_data.get("controller_id") or "").strip().casefold()
+                )
+
+                ack_asset = str(ack_data.get("asset_id") or "").strip().casefold()
+
+                ack_command = str(ack_data.get("command") or "").strip().upper()
+
+                ack_received_at = None
+
+                try:
+
+                    received_value = ack_data.get("received_at")
+
+                    if received_value:
+
+                        ack_received_at = parse_datetime(received_value)
+
+                except (TypeError, ValueError):
+
+                    ack_received_at = None
+
+                # ==========================================
+                # VALIDATE ACK USING SERVER RECEIPT TIME
+                # ==========================================
+
+                if (
+                    ack_controller == controller_id.casefold()
+                    and ack_asset == asset_id.casefold()
+                    and ack_command == "OFF"
+                    and ack_data.get("stage_id") == stage_id
+                    and ack_received_at is not None
+                    and timezone.is_aware(ack_received_at)
+                    and ack_received_at >= sent_at
+                ):
+
+                    logger.info(
+                        "OFF ACK RECEIVED | "
+                        "Controller: %s | Asset: %s | "
+                        "Status: %s | Received At: %s",
+                        controller_id,
+                        asset_id,
+                        ack_data.get("status"),
+                        ack_received_at,
+                    )
+
+                    return ack_data
+
+            time.sleep(0.1)
+
+        logger.warning(
+            "OFF ACK TIMEOUT | " "Controller: %s | Asset: %s",
+            controller_id,
+            asset_id,
+        )
+
+        return None
+
+    # ======================================================
+    # UPDATE ONLY THE MATCHING PENDING OFF REQUEST
+    # ======================================================
+
+    def _update_pending_off(
+        self,
+        pending_off_key,
+        request_id,
+        config_id,
+        updates,
+    ):
+
+        from django.core.cache import cache
+
+        try:
+
+            with transaction.atomic():
+
+                config = (
+                    StageEquipmentConfig.objects.select_for_update()
+                    .filter(id=config_id)
+                    .first()
+                )
+
+                if not config:
+
+                    return False
+
+                pending = cache.get(pending_off_key)
+
+                # Do not recreate a pending command that
+                # the STATUS handler already finalized.
+                #
+                # Do not overwrite a newer OFF request.
+
+                if (
+                    not isinstance(pending, dict)
+                    or pending.get("request_id") != request_id
+                ):
+
+                    return False
+
+                pending.update(updates)
+
+                cache.set(
+                    pending_off_key,
+                    pending,
+                    timeout=120,
+                )
+
+                return True
+
+        except Exception:
+
+            logger.exception(
+                "Failed to update pending OFF command | " "Request ID: %s",
+                request_id,
+            )
+
+        return False
 
 
 # ==========================================================

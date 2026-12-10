@@ -1,6 +1,8 @@
 import logging
 import json
 
+from equipment.models import EquipmentManualExecution
+
 from .client import MQTTClient
 from .publisher import MQTTPublisher
 from .subscriber import MQTTSubscriber
@@ -17,7 +19,7 @@ from treatment_process.models import (
     StageBatchEventLog,
     StageBatchEquipmentExecution,
     StageEquipmentConfig,
-    StageEquipmentConfig
+    StageEquipmentConfig,
 )
 from mqtt.redis_bus import redis_bus
 from treatment_process.models import TreatmentStage
@@ -30,10 +32,9 @@ from alerts.models import AlertType, Alert
 logger = logging.getLogger(__name__)
 
 
-
-
 import time
 import functools
+
 
 def measure_execution(func):
     @functools.wraps(func)
@@ -112,106 +113,494 @@ class MQTTService:
     # ------------------------------------------------------------------
     # ACK Handler
     # ------------------------------------------------------------------
+
     @measure_execution
     def handle_ack_message(self, topic, payload, controller_id):
-        """
-        Process ACK messages from controller.
-        - Stores the ACK in StageBatchEventLog
-        - Moves StageBatch from SENT → PENDING when COMMAND_RECEIVED is received
-        """
+
+        from django.core.cache import cache
+
+        # ==================================================
+        # 1. CAPTURE SERVER ACK RECEIPT TIME
+        # ==================================================
+
+        received_at = timezone.now()
+
+        # ==================================================
+        # 2. PARSE ACK PAYLOAD
+        # ==================================================
+
         try:
-            data = json.loads(payload) if isinstance(payload, str) else payload
-        except (json.JSONDecodeError, TypeError):
-            logger.exception("Invalid ACK JSON received from %s", controller_id)
+
+            data = json.loads(payload) if isinstance(payload, (str, bytes)) else payload
+
+        except (
+            json.JSONDecodeError,
+            TypeError,
+            UnicodeDecodeError,
+        ):
+
+            logger.exception(
+                "Invalid ACK JSON received from %s",
+                controller_id,
+            )
+
             return
 
         if not isinstance(data, dict):
-            logger.warning("ACK payload must be a JSON object: %s", controller_id)
+
+            logger.warning(
+                "ACK payload must be a JSON object | " "Controller: %s",
+                controller_id,
+            )
+
             return
 
-        payload_controller = str(data.get("controller_id", "")).strip()
-        event = str(data.get("event", "")).strip().upper()
+        # ==================================================
+        # 3. VALIDATE CONTROLLER ID
+        # ==================================================
 
-        # Validate controller_id
+        payload_controller = str(data.get("controller_id") or "").strip()
+
+        controller_code = str(controller_id or "").strip().casefold()
+
         if (
             not payload_controller
-            or payload_controller.lower() != controller_id.lower()
+            or not controller_code
+            or payload_controller.casefold() != controller_code
         ):
-            logger.warning("ACK controller ID mismatch: %s", controller_id)
+
+            logger.warning(
+                "ACK controller ID mismatch | " "Expected: %s | Received: %s",
+                controller_id,
+                payload_controller,
+            )
+
             return
 
-        # Find the related TreatmentStage
+        # ==================================================
+        # 4. EXTRACT ACK DETAILS
+        # ==================================================
+
+        event = str(data.get("event") or "").strip().upper()
+
+        asset_id = str(data.get("asset_id") or data.get("device_id") or "").strip()
+
+        asset_code = asset_id.casefold()
+
+        device_id = asset_id or None
+
+        command = (
+            str(data.get("command") or data.get("acked_command") or "").strip().upper()
+        )
+
+        ack_status = str(data.get("status") or "").strip().upper()
+
+        reason = data.get("reason")
+
+        device_date = data.get("date")
+
+        device_time = data.get("time")
+
+        device_timestamp = data.get("timestamp")
+
+        accepted_statuses = {
+            "SUCCESS",
+            "ACCEPTED",
+            "ALREADY_IN_STATE",
+        }
+
+        ack_accepted = ack_status in accepted_statuses
+
+        # ==================================================
+        # 5. SUPPORT LEGACY ENABLE ACK
+        # ==================================================
+
+        if not command and event in {
+            "ENABLE",
+            "ENABLE_ACK",
+        }:
+
+            command = "ENABLE"
+
+        # ==================================================
+        # 6. IDENTIFY ASSET ACK
+        # ==================================================
+
+        is_asset_ack = bool(
+            asset_id
+            and command
+            in {
+                "ENABLE",
+                "ON",
+                "OFF",
+            }
+        )
+
+        # ==================================================
+        # 7. PROCESS CONTROLLER TIMESTAMP
+        # ==================================================
+
+        controller_datetime = None
+
+        clock_difference_seconds = None
+
+        if device_timestamp is not None:
+
+            try:
+
+                controller_datetime = datetime.fromtimestamp(
+                    float(device_timestamp),
+                    tz=timezone.get_current_timezone(),
+                )
+
+                clock_difference_seconds = (
+                    received_at - controller_datetime
+                ).total_seconds()
+
+            except (
+                ValueError,
+                TypeError,
+                OverflowError,
+                OSError,
+            ):
+
+                logger.warning(
+                    "Invalid ACK controller timestamp | "
+                    "Controller: %s | Timestamp: %s",
+                    controller_id,
+                    device_timestamp,
+                )
+
+        # Controller clock mismatch is recorded for diagnosis.
+        # It is not used as the server ACK receipt timestamp.
+
+        if clock_difference_seconds is not None and abs(clock_difference_seconds) > 30:
+
+            logger.warning(
+                "CONTROLLER CLOCK MISMATCH | "
+                "Controller: %s | "
+                "Controller Time: %s | "
+                "Server Time: %s | "
+                "Difference: %.2f seconds",
+                controller_id,
+                controller_datetime,
+                received_at,
+                clock_difference_seconds,
+            )
+
+        # ==================================================
+        # 8. FIND TREATMENT STAGE
+        # ==================================================
+
         stage = TreatmentStage.objects.filter(
-            controller_id__iexact=controller_id
+            controller_id__iexact=controller_id,
         ).first()
 
         if not stage:
-            logger.warning("No treatment stage found for controller %s", controller_id)
+
+            logger.warning(
+                "No treatment stage found | Controller: %s",
+                controller_id,
+            )
+
             return
 
-        device_id = data.get("device_id")
-        device_date = data.get("date")
-        device_time = data.get("time")
-        reason = data.get("reason")
+        # ==================================================
+        # 9. PREPARE RAW PAYLOAD
+        # ==================================================
 
-        with transaction.atomic():
-            # Look for the latest batch that is still in SENT status
-            batch = (
-                StageBatch.objects.select_for_update()
-                .filter(stage=stage, status__in=["SENT"])
-                .order_by("-created_at")
-                .first()
-            )
+        raw_payload = (
+            payload if isinstance(payload, str) else json.dumps(data, default=str)
+        )
 
-            # Always store the ACK event (even if no batch found)
-            event_log = StageBatchEventLog.objects.create(
-                stage_batch=batch,
-                stage=stage,
-                controller_id=controller_id,
-                device_id=device_id,
-                topic=topic,
-                message_type="ACK",
-                event=event,
-                reason=reason,
-                device_date=device_date,
-                device_time=device_time,
-                raw_payload=(
-                    payload if isinstance(payload, str) else json.dumps(payload)
-                ),
-                parsed_payload=data,
-            )
+        # ==================================================
+        # 10. STORE ACK AND PROCESS BATCH
+        # ==================================================
 
-            if not batch:
-                logger.warning(
-                    "ACK stored without matching active batch. Controller: %s",
-                    controller_id,
+        try:
+
+            with transaction.atomic():
+
+                batch = None
+
+                # Asset commands must not modify
+                # automatic batch acknowledgement state.
+
+                if not is_asset_ack:
+
+                    batch = (
+                        StageBatch.objects.select_for_update()
+                        .filter(
+                            stage=stage,
+                            status="SENT",
+                        )
+                        .order_by("-created_at")
+                        .first()
+                    )
+
+                # ==========================================
+                # 11. STORE ACK EVENT LOG
+                # ==========================================
+
+                event_log = StageBatchEventLog.objects.create(
+                    stage_batch=batch,
+                    stage=stage,
+                    controller_id=controller_id,
+                    device_id=device_id,
+                    topic=topic,
+                    message_type="ACK",
+                    event=event or command,
+                    reason=reason,
+                    device_date=device_date,
+                    device_time=device_time,
+                    raw_payload=raw_payload,
+                    parsed_payload=data,
                 )
-                return
 
-            # Move batch from SENT → PENDING when we receive COMMAND_RECEIVED
-            if event == "COMMAND_RECEIVED" and batch.status == "SENT":
-                batch.status = "PENDING"
-                batch.save(update_fields=["status", "updated_at"])
+                # ==========================================
+                # 12. HANDLE ASSET ACK
+                # ==========================================
+
+                if is_asset_ack:
+
+                    ack_data = {
+                        "controller_id": controller_id,
+                        "stage_id": stage.id,
+                        "asset_id": asset_id,
+                        "command": command,
+                        "status": ack_status,
+                        "reason": reason,
+                        # Canonical ACK timestamp: Django server receipt time.
+                        "timestamp": received_at.timestamp(),
+                        # Original controller timestamp.
+                        "controller_timestamp": device_timestamp,
+                        "controller_datetime": (
+                            controller_datetime.isoformat()
+                            if controller_datetime
+                            else None
+                        ),
+                        # Django server receipt timestamp.
+                        "received_at": received_at.isoformat(),
+                        "received_timestamp": (received_at.timestamp()),
+                        "clock_difference_seconds": (clock_difference_seconds),
+                        "accepted": ack_accepted,
+                        "event_log_id": event_log.id,
+                        # ACK acceptance alone does not
+                        # confirm physical equipment state.
+                        "physical_state_confirmed": False,
+                    }
+
+                    # ======================================
+                    # 13. PREPARE CACHE KEY
+                    # ======================================
+
+                    cache_key = (
+                        f"mqtt_ack:" f"{controller_code}:" f"{command}:" f"{asset_code}"
+                    )
+
+                    # ======================================
+                    # 14. CACHE ACK AFTER DATABASE COMMIT
+                    # ======================================
+
+                    def cache_asset_ack():
+
+                        try:
+
+                            cache.set(
+                                cache_key,
+                                ack_data,
+                                timeout=30,
+                            )
+
+                            # Preserve compatibility with
+                            # existing ENABLE ACK polling.
+
+                            if command == "ENABLE" and ack_accepted:
+
+                                legacy_key = f"mqtt_ack:ENABLE:" f"{asset_code}"
+
+                                cache.set(
+                                    legacy_key,
+                                    ack_status,
+                                    timeout=15,
+                                )
+
+                            # ==============================
+                            # ACCEPTED ACK
+                            # ==============================
+
+                            if ack_accepted:
+
+                                logger.info(
+                                    "%s ACK ACCEPTED | "
+                                    "Controller: %s | "
+                                    "Asset: %s | "
+                                    "Status: %s | "
+                                    "Controller Timestamp: %s | "
+                                    "Server Received At: %s",
+                                    command,
+                                    controller_id,
+                                    asset_id,
+                                    ack_status,
+                                    device_timestamp,
+                                    received_at,
+                                )
+
+                            # ==============================
+                            # REJECTED ACK
+                            # ==============================
+
+                            else:
+
+                                logger.warning(
+                                    "%s ACK NOT ACCEPTED | "
+                                    "Controller: %s | "
+                                    "Asset: %s | "
+                                    "Status: %s | "
+                                    "Reason: %s | "
+                                    "Server Received At: %s",
+                                    command,
+                                    controller_id,
+                                    asset_id,
+                                    ack_status,
+                                    reason,
+                                    received_at,
+                                )
+
+                            # ==============================
+                            # PRINT COMPLETE ACK DETAILS
+                            # ==============================
+
+                            print(
+                                "\n====================================",
+                                flush=True,
+                            )
+
+                            print(
+                                f"{command} ACK RECEIVED",
+                                flush=True,
+                            )
+
+                            print(
+                                "====================================",
+                                flush=True,
+                            )
+
+                            print(
+                                json.dumps(
+                                    ack_data,
+                                    indent=4,
+                                    default=str,
+                                ),
+                                flush=True,
+                            )
+
+                            print(
+                                "====================================\n",
+                                flush=True,
+                            )
+
+                        except Exception:
+
+                            logger.exception(
+                                "Failed to cache asset ACK | "
+                                "Controller: %s | "
+                                "Asset: %s | "
+                                "Command: %s",
+                                controller_id,
+                                asset_id,
+                                command,
+                            )
+
+                    transaction.on_commit(cache_asset_ack)
+
+                    return
+
+                # ==========================================
+                # 15. HANDLE ACK WITHOUT ACTIVE BATCH
+                # ==========================================
+
+                if not batch:
+
+                    logger.info(
+                        "ACK stored without matching batch | "
+                        "Controller: %s | "
+                        "Event Log ID: %s",
+                        controller_id,
+                        event_log.id,
+                    )
+
+                    return
+
+                # ==========================================
+                # 16. BATCH COMMAND RECEIVED
+                # ==========================================
+
+                if event == "COMMAND_RECEIVED" and batch.status == "SENT":
+
+                    batch.status = "PENDING"
+
+                    batch.save(
+                        update_fields=[
+                            "status",
+                            "updated_at",
+                        ]
+                    )
+
+                    logger.info(
+                        "STAGE BATCH UPDATED | " "Batch: %s | SENT -> PENDING",
+                        batch.batch_number,
+                    )
+
+                # ==========================================
+                # 17. BATCH COMMAND REJECTED
+                # ==========================================
+
+                elif event == "COMMAND_REJECTED" and batch.status == "SENT":
+
+                    batch.status = "REJECTED"
+
+                    batch.save(
+                        update_fields=[
+                            "status",
+                            "updated_at",
+                        ]
+                    )
+
+                    logger.warning(
+                        "STAGE BATCH REJECTED | " "Batch: %s | Reason: %s",
+                        batch.batch_number,
+                        reason,
+                    )
+
+                # ==========================================
+                # 18. FINAL ACK LOG
+                # ==========================================
 
                 logger.info(
-                    "STAGE BATCH UPDATED | Batch: %s | SENT -> PENDING",
+                    "ACK STORED | "
+                    "Event Log ID: %s | "
+                    "Batch: %s | "
+                    "Event: %s | "
+                    "Reason: %s | "
+                    "Received At: %s",
+                    event_log.id,
                     batch.batch_number,
+                    event,
+                    reason,
+                    received_at,
                 )
 
-            elif event == "COMMAND_REJECTED" and batch.status == "SENT":
-                batch.status = "REJECTED"
-                batch.save(update_fields=["status", "updated_at"])
+        except Exception:
 
-                logger.info(
-                    "STAGE BATCH UPDATED | Batch: %s | SENT -> PENDING",
-                    batch.batch_number,
-                )
-
-
-            logger.info(
-                "ACK STORED | Event Log ID: %s | Batch: %s",
-                event_log.id,
-                batch.batch_number,
+            logger.exception(
+                "ACK PROCESSING FAILED | "
+                "Controller: %s | "
+                "Asset: %s | "
+                "Command: %s",
+                controller_id,
+                asset_id,
+                command,
             )
 
     # ------------------------------------------------------------------
@@ -224,11 +613,7 @@ class MQTTService:
         Heartbeats are not stored individually in the database.
         """
         try:
-            data = (
-                json.loads(payload)
-                if isinstance(payload, str)
-                else payload
-            )
+            data = json.loads(payload) if isinstance(payload, str) else payload
 
             if not isinstance(data, dict):
                 logger.warning(
@@ -237,13 +622,9 @@ class MQTTService:
                 )
                 return
 
-            payload_controller = str(
-                data.get("controller_id", "")
-            ).strip()
+            payload_controller = str(data.get("controller_id", "")).strip()
 
-            heartbeat = str(
-                data.get("Heartbeat", "")
-            ).strip().upper()
+            heartbeat = str(data.get("Heartbeat", "")).strip().upper()
 
             if payload_controller.casefold() != controller_id.casefold():
                 logger.warning(
@@ -273,9 +654,7 @@ class MQTTService:
                 )
                 return
 
-            redis_key = (
-                f"iocl:controller:heartbeat:{controller_id.casefold()}"
-            )
+            redis_key = f"iocl:controller:heartbeat:{controller_id.casefold()}"
 
             # Refresh heartbeat TTL to 15 seconds.
             redis_bus.client.set(
@@ -291,18 +670,14 @@ class MQTTService:
                 TreatmentStage.objects.filter(
                     pk=stage.pk,
                     controller_status="OFFLINE",
-                ).update(
-                    controller_status="ONLINE"
-                )
+                ).update(controller_status="ONLINE")
 
                 # Activate eligible equipment configurations
                 updated_configs = StageEquipmentConfig.objects.filter(
                     stage_id=stage.pk,
                     is_active=True,
                     status="INACTIVE",
-                ).update(
-                    status="ACTIVE"
-                )
+                ).update(status="ACTIVE")
 
                 logger.info(
                     "CONTROLLER ONLINE | Stage: %s | Activated Configurations: %s",
@@ -322,385 +697,1270 @@ class MQTTService:
                 controller_id,
             )
 
+    # ------------------------------------------------------------------
+    # STATUS Handler
+    # ------------------------------------------------------------------
+
     @measure_execution
     def handle_status_message(self, topic, payload, controller_id):
-        """
-        Process STATUS messages from controller.
-        - Stores every event in StageBatchEventLog
-        - Updates StageEquipmentConfig (ON/OFF + timestamps)
-        - Creates / completes StageBatchEquipmentExecution records
-        - Moves batch to RUNNING or COMPLETED when appropriate
-        """
+
+        status_received_at = timezone.now()
+
+        from django.core.cache import cache
+        from django.utils.dateparse import parse_datetime
+        from django.contrib.auth import get_user_model
+
+        # =====================================================
+        # 1. VALIDATE PAYLOAD
+        # =====================================================
+
         try:
-            data = json.loads(payload) if isinstance(payload, str) else payload
-        except (json.JSONDecodeError, TypeError):
-            logger.exception("Invalid STATUS JSON from %s", controller_id)
+
+            data = json.loads(payload) if isinstance(payload, (str, bytes)) else payload
+
+        except (json.JSONDecodeError, TypeError, UnicodeDecodeError):
+
+            logger.exception(
+                "Invalid STATUS JSON from %s",
+                controller_id,
+            )
+
             return
 
         if not isinstance(data, dict):
+
             logger.warning("STATUS payload must be a JSON object")
+
             return
 
-        # Validate controller
-        payload_controller = str(data.get("controller_id", "")).strip()
+        # =====================================================
+        # 2. VALIDATE CONTROLLER
+        # =====================================================
+
+        payload_controller = str(data.get("controller_id") or "").strip()
+
         if (
             not payload_controller
-            or payload_controller.lower() != controller_id.lower()
+            or payload_controller.casefold() != controller_id.casefold()
         ):
-            logger.warning("STATUS controller ID mismatch: %s", controller_id)
+
+            logger.warning(
+                "STATUS controller ID mismatch | "
+                "Topic Controller: %s | Payload Controller: %s",
+                controller_id,
+                payload_controller,
+            )
+
             return
 
-        event = str(data.get("event", "")).strip().upper()
-        device_id = str(data.get("device_id", "")).strip()
+        # =====================================================
+        # 3. GET EVENT DETAILS
+        # =====================================================
+
+        event = str(data.get("event") or "").strip().upper()
+
+        device_id = str(data.get("asset_id") or data.get("device_id") or "").strip()
 
         if not event:
-            logger.warning("STATUS event is missing from %s", controller_id)
+
+            logger.warning(
+                "STATUS event is missing from %s",
+                controller_id,
+            )
+
             return
 
-        # Find treatment stage
+        # =====================================================
+        # 4. GET DEVICE TIMESTAMP
+        # =====================================================
+
+        device_datetime = None
+
+        timestamp = data.get("timestamp")
+
+        if timestamp is not None:
+
+            try:
+
+                device_datetime = datetime.fromtimestamp(
+                    float(timestamp),
+                    tz=timezone.get_current_timezone(),
+                )
+
+            except (
+                ValueError,
+                TypeError,
+                OverflowError,
+                OSError,
+            ):
+
+                logger.warning(
+                    "Invalid Unix timestamp | " "Controller: %s | Timestamp: %s",
+                    controller_id,
+                    timestamp,
+                )
+
+        if device_datetime is None and data.get("date") and data.get("time"):
+
+            try:
+
+                device_datetime = datetime.strptime(
+                    f"{data.get('date')} {data.get('time')}",
+                    "%Y-%m-%d %H:%M:%S",
+                )
+
+                if timezone.is_naive(device_datetime):
+
+                    device_datetime = timezone.make_aware(
+                        device_datetime,
+                        timezone.get_current_timezone(),
+                    )
+
+            except (ValueError, TypeError):
+
+                logger.warning(
+                    "Invalid device date/time | " "Date: %s | Time: %s",
+                    data.get("date"),
+                    data.get("time"),
+                )
+
+        if device_datetime is None:
+
+            logger.warning(
+                "STATUS ignored: missing valid timestamp | " "Controller: %s",
+                controller_id,
+            )
+
+            return
+
+        # =====================================================
+        # 5. VALIDATE TIMESTAMP FRESHNESS
+        # =====================================================
+
+        age = (status_received_at - device_datetime).total_seconds()
+
+        if not -5 <= age <= 30:
+
+            logger.warning(
+                "STATUS timestamp outside freshness window | "
+                "Controller: %s | Age: %.2f seconds",
+                controller_id,
+                age,
+            )
+
+            return
+
+        received_time = timezone.localtime(status_received_at).time()
+
+        # =====================================================
+        # 6. GET TREATMENT STAGE
+        # =====================================================
+
         stage = TreatmentStage.objects.filter(
-            controller_id__iexact=controller_id
+            controller_id__iexact=controller_id,
         ).first()
 
         if not stage:
-            logger.warning("No treatment stage found for %s", controller_id)
-            return
 
-        # Try to find the equipment by device_id
-        equipment = None
-        if device_id:
-            equipment = stage.equipments.filter(code__iexact=device_id).first()
-
-        if device_id and not equipment and device_id.lower() != controller_id.lower():
             logger.warning(
-                "Equipment %s not found under stage %s",
-                device_id,
-                stage.name,
+                "No treatment stage found for %s",
+                controller_id,
             )
 
-        # Mapping of important events → how we should treat them
+            return
+
+        # =====================================================
+        # 7. GET EQUIPMENT
+        # =====================================================
+
+        equipment = None
+
+        if device_id:
+
+            mapping = (
+                StageEquipmentConfig.objects.select_related("equipment")
+                .filter(
+                    stage=stage,
+                    equipment__code__iexact=device_id,
+                    is_active=True,
+                )
+                .first()
+            )
+
+            equipment = mapping.equipment if mapping else None
+
+        # =====================================================
+        # 8. RAW PAYLOAD
+        # =====================================================
+
+        raw_payload = payload if isinstance(payload, str) else json.dumps(data)
+
+        # =====================================================
+        # 9. LEGACY EVENT MAPPING
+        # =====================================================
+
         event_mapping = {
             "VALVE_OPENED": {
                 "operation": "VALVE",
                 "payload_field": "valve",
                 "expected_state": "ON",
                 "new_state": "ON",
-                "action": "START",
             },
             "VALVE_CLOSED": {
                 "operation": "VALVE",
                 "payload_field": "valve",
                 "expected_state": "OFF",
                 "new_state": "OFF",
-                "action": "END",
             },
             "PUMP_STARTED": {
                 "operation": "PUMP",
                 "payload_field": "pump",
                 "expected_state": "ON",
                 "new_state": "ON",
-                "action": "START",
             },
             "PUMP_STOPPED": {
                 "operation": "PUMP",
                 "payload_field": "pump",
                 "expected_state": "OFF",
                 "new_state": "OFF",
-                "action": "END",
             },
         }
 
-        raw_payload = payload if isinstance(payload, str) else json.dumps(payload)
+        # =====================================================
+        # 10. DATABASE TRANSACTION
+        # =====================================================
 
-        with transaction.atomic():
-            # Find latest open batch
-            batch = (
-                StageBatch.objects.select_for_update()
-                .filter(stage=stage, status__in=["SENT", "PENDING", "RUNNING"])
-                .order_by("-created_at")
-                .first()
-            )
+        try:
 
-            # Always store the event
-            event_log = StageBatchEventLog.objects.create(
-                stage_batch=batch,
-                stage=stage,
-                equipment=equipment,
-                controller_id=controller_id,
-                device_id=device_id,
-                topic=topic,
-                message_type="STATUS",
-                event=event,
-                state=data.get("state"),
-                reason=data.get("reason"),
-                device_date=data.get("date"),
-                device_time=data.get("time"),
-                raw_payload=raw_payload,
-                parsed_payload=data,
-            )
+            with transaction.atomic():
 
-            if not batch:
-                logger.warning(
-                    "STATUS stored without active batch | Controller: %s | Event: %s",
-                    controller_id,
-                    event,
-                )
-                return
+                # =============================================
+                # GET LATEST ACTIVE BATCH
+                # =============================================
 
-            # Update overall batch status
-            if event == "CYCLE_COMPLETED":
-                print("++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++")
-
-                if batch.status in ["SENT", "PENDING", "RUNNING"]:
-                    batch.status = "COMPLETED"
-                    batch.completed_at = event_log.received_at
-
-                    if not batch.started_at:
-                        batch.started_at = batch.created_at
-
-                    batch.save(
-                        update_fields=[
-                            "status",
-                            "started_at",
-                            "completed_at",
-                            "updated_at",
-                        ]
+                batch = (
+                    StageBatch.objects.select_for_update()
+                    .filter(
+                        stage=stage,
+                        status__in=[
+                            "SENT",
+                            "PENDING",
+                            "RUNNING",
+                        ],
                     )
-                    logger.info("STAGE BATCH COMPLETED | Batch: %s", batch.batch_number)
-
-            elif event in ["CYCLE_ABORTED", "RECOVERY_BLOCKED"]:
-                print("--------------------------------------------------------------------------------------------------")
-                if batch.status in ["PENDING","RUNNING"]:
-                    batch.status = "STOPPED"
-                    batch.completed_at = event_log.received_at
-    
-                    batch.save(
-                        update_fields=["status","completed_at","updated_at"]
-                    )
-                    logger.info("STAGE BATCH ABORTED | Batch: %s", batch.batch_number)
-
-
-            # Validate the event against the payload field
-            transition = event_mapping.get(event)
-            valid_transition = False
-
-            if transition and equipment:
-                reported_state = (
-                    str(data.get(transition["payload_field"], "")).strip().upper()
+                    .order_by("-created_at")
+                    .first()
                 )
 
-                if reported_state == transition["expected_state"]:
-                    valid_transition = True
-                else:
-                    logger.warning(
-                        "Event/state mismatch | Event: %s | Device: %s | "
-                        "Expected: %s | Received: %s",
-                        event,
-                        device_id,
-                        transition["expected_state"],
-                        reported_state,
-                    )
+                # =============================================
+                # STORE STATUS EVENT
+                # =============================================
 
-            # Update StageEquipmentConfig (start/end time + state)
-            if valid_transition:
-                config = StageEquipmentConfig.objects.filter(
+                event_log = StageBatchEventLog.objects.create(
+                    stage_batch=batch,
                     stage=stage,
                     equipment=equipment,
-                    is_active=True,
-                ).first()
+                    controller_id=controller_id,
+                    device_id=device_id,
+                    topic=topic,
+                    message_type="STATUS",
+                    event=event,
+                    state=data.get("state"),
+                    reason=data.get("reason"),
+                    device_date=data.get("date"),
+                    device_time=data.get("time"),
+                    raw_payload=raw_payload,
+                    parsed_payload=data,
+                )
 
-                if not config:
-                    logger.warning(
-                        "Active equipment configuration not found | Stage: %s | Equipment: %s",
-                        stage.name,
-                        equipment.code,
+                # =============================================
+                # PREPARE EQUIPMENT TRANSITIONS
+                # =============================================
+
+                transitions = []
+
+                # =============================================
+                # 11. HANDLE SYSTEM_STATUS
+                # =============================================
+
+                if event == "SYSTEM_STATUS":
+
+                    assets = data.get("assets") or []
+
+                    if not isinstance(assets, list):
+
+                        logger.warning("Invalid SYSTEM_STATUS assets format")
+
+                        assets = []
+
+                    for asset in assets:
+
+                        if not isinstance(asset, dict):
+
+                            continue
+
+                        asset_id = str(asset.get("asset_id") or "").strip()
+
+                        asset_type = str(asset.get("asset_type") or "").strip().upper()
+
+                        asset_state = str(asset.get("state") or "").strip().upper()
+
+                        if not asset_id:
+
+                            continue
+
+                        mapping = (
+                            StageEquipmentConfig.objects.select_related("equipment")
+                            .filter(
+                                stage=stage,
+                                equipment__code__iexact=asset_id,
+                                is_active=True,
+                            )
+                            .first()
+                        )
+
+                        asset_equipment = mapping.equipment if mapping else None
+
+                        if not asset_equipment:
+
+                            logger.warning(
+                                "SYSTEM_STATUS EQUIPMENT NOT FOUND | "
+                                "Asset: %s | Stage: %s",
+                                asset_id,
+                                stage.name,
+                            )
+
+                            continue
+
+                        new_state = None
+                        operation = None
+                        transition_event = None
+
+                        # -------------------------------------
+                        # PUMP / MOTOR STATE
+                        # -------------------------------------
+
+                        if asset_type in {"PUMP", "MOTOR"}:
+
+                            operation = "PUMP"
+
+                            if asset.get("feedback_valid") is not True:
+                                logger.warning(
+                                    "INVALID PUMP FEEDBACK | Asset: %s", asset_id
+                                )
+                                continue
+
+                            contactor_active = asset.get("contactor_active")
+
+                            if (
+                                asset_state
+                                in {
+                                    "ON",
+                                    "RUNNING",
+                                }
+                                and contactor_active is True
+                            ):
+
+                                new_state = "ON"
+
+                                transition_event = "PUMP_STARTED"
+
+                            elif (
+                                asset_state
+                                in {
+                                    "OFF",
+                                    "IDLE",
+                                    "STOPPED",
+                                }
+                                and contactor_active is False
+                            ):
+
+                                new_state = "OFF"
+
+                                transition_event = "PUMP_STOPPED"
+
+                        # -------------------------------------
+                        # VALVE STATE
+                        # -------------------------------------
+
+                        elif asset_type == "VALVE":
+
+                            operation = "VALVE"
+
+                            if asset_state in {"ON", "OPEN"}:
+
+                                new_state = "ON"
+
+                                transition_event = "VALVE_OPENED"
+
+                            elif asset_state in {"OFF", "CLOSED"}:
+
+                                new_state = "OFF"
+
+                                transition_event = "VALVE_CLOSED"
+
+                        # -------------------------------------
+                        # IGNORE UNCONFIRMED STATES
+                        # -------------------------------------
+
+                        if new_state is None:
+
+                            logger.info(
+                                "ASSET STATE NOT CONFIRMED | "
+                                "Asset: %s | Type: %s | "
+                                "State: %s | Contactor: %r",
+                                asset_id,
+                                asset_type,
+                                asset_state,
+                                asset.get("contactor_active"),
+                            )
+
+                            continue
+
+                        transitions.append(
+                            {
+                                "equipment": asset_equipment,
+                                "operation": operation,
+                                "new_state": new_state,
+                                "event": transition_event,
+                            }
+                        )
+
+                # =============================================
+                # 12. HANDLE LEGACY EQUIPMENT EVENTS
+                # =============================================
+
+                elif event in event_mapping:
+
+                    transition = event_mapping[event]
+
+                    if not equipment:
+
+                        logger.warning(
+                            "STATUS EQUIPMENT NOT FOUND | " "Device: %s | Event: %s",
+                            device_id,
+                            event,
+                        )
+
+                    else:
+
+                        reported_state = (
+                            str(
+                                data.get(transition["payload_field"])
+                                or data.get("state")
+                                or ""
+                            )
+                            .strip()
+                            .upper()
+                        )
+
+                        if transition["operation"] == "PUMP" and (
+                            data.get("feedback_valid") is not True
+                            or data.get("contactor_active")
+                            is not (transition["new_state"] == "ON")
+                        ):
+                            logger.warning(
+                                "LEGACY PUMP FEEDBACK NOT VERIFIED | %s", device_id
+                            )
+                        elif reported_state == transition["expected_state"]:
+
+                            transitions.append(
+                                {
+                                    "equipment": equipment,
+                                    "operation": transition["operation"],
+                                    "new_state": transition["new_state"],
+                                    "event": event,
+                                }
+                            )
+
+                        else:
+
+                            logger.warning(
+                                "EVENT STATE MISMATCH | "
+                                "Event: %s | Device: %s | "
+                                "Expected: %s | Received: %s",
+                                event,
+                                device_id,
+                                transition["expected_state"],
+                                reported_state,
+                            )
+
+                # =============================================
+                # 13. PROCESS EQUIPMENT STATE TRANSITIONS
+                # =============================================
+
+                for transition in transitions:
+
+                    current_equipment = transition["equipment"]
+
+                    operation = transition["operation"]
+
+                    new_state = transition["new_state"]
+
+                    transition_event = transition["event"]
+
+                    # -----------------------------------------
+                    # GET STAGE EQUIPMENT CONFIGURATION
+                    # -----------------------------------------
+
+                    config = (
+                        StageEquipmentConfig.objects.select_for_update()
+                        .filter(
+                            stage=stage,
+                            equipment=current_equipment,
+                            is_active=True,
+                        )
+                        .first()
                     )
-                else:
-                    # received_time = timezone.localtime(event_log.received_at).time()
-                    received_time = datetime.strptime(
-                        str(data.get("time")),
-                        "%H:%M:%S"
-                    ).time()
 
-                    if transition["action"] == "START":
-                        # Only set start_time if it was previously OFF
-                        if config.current_state != "ON":
+                    if not config:
+
+                        logger.warning(
+                            "ACTIVE EQUIPMENT CONFIG NOT FOUND | "
+                            "Stage: %s | Equipment: %s",
+                            stage.name,
+                            current_equipment.code,
+                        )
+
+                        continue
+
+                    previous_state = config.current_state
+
+                    asset_code = str(current_equipment.code).casefold()
+
+                    controller_code = controller_id.casefold()
+
+                    # =========================================
+                    # 14. PREPARE CACHE KEYS
+                    # =========================================
+
+                    pending_on_key = f"mqtt_pending:{controller_code}:" f"{asset_code}"
+
+                    pending_off_key = (
+                        f"mqtt_pending:{controller_code}:" f"{asset_code}:OFF"
+                    )
+
+                    on_ack_key = f"mqtt_ack:{controller_code}:" f"ON:{asset_code}"
+
+                    state_timestamp_key = (
+                        f"mqtt_state_timestamp:" f"{controller_code}:{asset_code}"
+                    )
+
+                    pending_on = None
+                    pending_off = None
+                    on_ack = None
+                    off_ack = None
+                    last_state = None
+
+                    try:
+
+                        pending_on = cache.get(pending_on_key)
+
+                        pending_off = cache.get(pending_off_key)
+
+                        on_ack = cache.get(on_ack_key)
+                        off_ack = cache.get(
+                            f"mqtt_ack:{controller_code}:OFF:{asset_code}"
+                        )
+
+                        last_state = cache.get(state_timestamp_key)
+
+                    except Exception:
+
+                        logger.exception(
+                            "CACHE READ FAILED | Asset: %s",
+                            asset_code,
+                        )
+
+                    # =========================================
+                    # 15. CHECK STALE STATUS
+                    # =========================================
+
+                    last_timestamp = None
+
+                    if isinstance(last_state, dict):
+
+                        last_timestamp = last_state.get("timestamp")
+
+                    elif isinstance(last_state, (int, float)):
+
+                        last_timestamp = last_state
+
+                    if (
+                        isinstance(last_timestamp, (int, float))
+                        and device_datetime.timestamp() < last_timestamp
+                    ):
+
+                        logger.warning(
+                            "STALE STATUS IGNORED | " "Asset: %s | Timestamp: %s",
+                            asset_code,
+                            device_datetime,
+                        )
+
+                        continue
+
+                    # Conflicting states with identical timestamps
+                    # cannot be reliably ordered.
+
+                    if (
+                        isinstance(last_state, dict)
+                        and last_timestamp == device_datetime.timestamp()
+                        and last_state.get("state") != new_state
+                    ):
+
+                        logger.warning(
+                            "CONFLICTING STATUS TIMESTAMP | " "Asset: %s | State: %s",
+                            asset_code,
+                            new_state,
+                        )
+
+                        continue
+
+                    # =========================================
+                    # 16. VALIDATE PENDING COMMAND
+                    # =========================================
+
+                    def matches_pending(record, command):
+
+                        return (
+                            isinstance(record, dict)
+                            and record.get("command") == command
+                            and record.get("equipment_id") == current_equipment.id
+                            and record.get("stage_id") == stage.id
+                            and record.get("config_id") == config.id
+                            and str(record.get("controller_id") or "").casefold()
+                            == controller_code
+                            and str(record.get("asset_id") or "").casefold()
+                            == asset_code
+                        )
+
+                    def confirmed(record, command, ack):
+                        if not matches_pending(record, command) or not record.get(
+                            "request_id"
+                        ):
+                            return False
+                        if record.get("phase") not in {
+                            f"{command}_SENT",
+                            f"{command}_ACKNOWLEDGED",
+                            f"{command}_ACK_TIMEOUT",
+                            f"{command}_SUPERSEDED",
+                        }:
+                            return False
+                        if command == "ON" and (
+                            record.get("superseded_by_off") or pending_off
+                        ):
+                            return False
+                        try:
+                            sent = parse_datetime(record[f"{command.lower()}_sent_at"])
+                            if (
+                                isinstance(ack, dict)
+                                and ack.get("accepted") is True
+                                and ack.get("command") == command
+                                and ack.get("stage_id") == stage.id
+                                and str(ack.get("controller_id") or "").casefold()
+                                == controller_code
+                                and str(ack.get("asset_id") or "").casefold()
+                                == asset_code
+                            ):
+                                ack_received = parse_datetime(ack["received_at"])
+                                ack_device = float(ack["controller_timestamp"])
+                            elif record.get("command_status") == "ACKNOWLEDGED":
+                                ack_received = parse_datetime(record["ack_received_at"])
+                                ack_event = StageBatchEventLog.objects.filter(
+                                    pk=record.get("ack_event_log_id"),
+                                    stage=stage,
+                                    message_type="ACK",
+                                    controller_id__iexact=controller_id,
+                                    device_id__iexact=asset_code,
+                                ).first()
+                                if not ack_event or not isinstance(
+                                    ack_event.parsed_payload, dict
+                                ):
+                                    return False
+                                original_ack = ack_event.parsed_payload
+                                if str(
+                                    original_ack.get("command")
+                                    or original_ack.get("acked_command")
+                                    or ""
+                                ).upper() != command or str(
+                                    original_ack.get("status") or ""
+                                ).upper() not in {
+                                    "SUCCESS",
+                                    "ACCEPTED",
+                                    "ALREADY_IN_STATE",
+                                }:
+                                    return False
+                                ack_device = float(original_ack["timestamp"])
+                            else:
+                                return False
+                            return (
+                                sent is not None
+                                and timezone.is_aware(sent)
+                                and ack_received is not None
+                                and timezone.is_aware(ack_received)
+                                and sent <= ack_received <= status_received_at
+                                and device_datetime.timestamp() >= ack_device
+                                and device_datetime.timestamp() >= sent.timestamp() - 5
+                            )
+                        except (KeyError, TypeError, ValueError, OverflowError):
+                            return False
+
+                    manual_pending = operation == "PUMP" and matches_pending(
+                        pending_on, "ON"
+                    )
+                    on_confirmed = manual_pending and confirmed(
+                        pending_on, "ON", on_ack
+                    )
+                    off_confirmed = operation == "PUMP" and confirmed(
+                        pending_off, "OFF", off_ack
+                    )
+                    if operation == "PUMP" and (pending_on or pending_off):
+                        logger.info(
+                            "COMMAND CONFIRMATION | Asset: %s | State: %s | ON: %s | OFF: %s | Server receipt: %s",
+                            asset_code,
+                            new_state,
+                            on_confirmed,
+                            off_confirmed,
+                            status_received_at,
+                        )
+                    finalize = []
+
+                    # =========================================
+                    # 17. GET ACTIVE MANUAL EXECUTIONS
+                    # =========================================
+
+                    manual_executions = list(
+                        EquipmentManualExecution.objects.select_for_update()
+                        .filter(
+                            stage=stage,
+                            equipment=current_equipment,
+                            action="ON",
+                            ended_at__isnull=True,
+                        )
+                        .order_by("-started_at", "-id")
+                    )
+
+                    # =========================================
+                    # 18. HANDLE CONFIRMED ON STATE
+                    # =========================================
+
+                    if new_state == "ON":
+
+                        # -------------------------------------
+                        # CREATE MANUAL EXECUTION
+                        # -------------------------------------
+
+                        if manual_pending and not manual_executions and not batch:
+
+                            performed_by_id = pending_on.get("performed_by_id")
+
+                            valid_confirmation = on_confirmed
+
+                            user_exists = False
+
+                            if valid_confirmation and performed_by_id:
+
+                                user_exists = (
+                                    get_user_model()
+                                    .objects.filter(
+                                        pk=performed_by_id,
+                                    )
+                                    .exists()
+                                )
+
+                            if valid_confirmation and user_exists:
+
+                                manual_execution = (
+                                    EquipmentManualExecution.objects.create(
+                                        equipment=current_equipment,
+                                        stage=stage,
+                                        action="ON",
+                                        started_at=status_received_at,
+                                        performed_by_id=performed_by_id,
+                                    )
+                                )
+
+                                manual_executions.append(manual_execution)
+
+                                logger.info(
+                                    "MANUAL EXECUTION CREATED | "
+                                    "Log ID: %s | Asset: %s | "
+                                    "User: %s | Started At: %s",
+                                    manual_execution.id,
+                                    asset_code,
+                                    performed_by_id,
+                                    status_received_at,
+                                )
+
+                            else:
+
+                                logger.warning(
+                                    "MANUAL ON ATTRIBUTION PENDING | "
+                                    "Asset: %s | ACK Valid: %s",
+                                    asset_code,
+                                    valid_confirmation,
+                                )
+
+                        # -------------------------------------
+                        # UPDATE EQUIPMENT CONFIGURATION
+                        # -------------------------------------
+
+                        if previous_state != "ON":
+
                             config.current_state = "ON"
+
                             config.start_time = received_time
+
                             config.end_time = None
-                            config.duration_seconds = None
+
                             config.save(
                                 update_fields=[
                                     "current_state",
                                     "start_time",
                                     "end_time",
-                                    "duration_seconds",
                                     "updated_at",
                                 ]
                             )
 
-                    elif transition["action"] == "END":
-                        config.current_state = "OFF"
-                        config.end_time = received_time
-                        config.save(
-                            update_fields=["current_state", "end_time", "updated_at"]
-                        )
+                            logger.info(
+                                "EQUIPMENT STATE UPDATED | "
+                                "Config ID: %s | Asset: %s | "
+                                "%s -> ON",
+                                config.id,
+                                asset_code,
+                                previous_state,
+                            )
 
-            
-            # Get exact device timestamp from STATUS payload
-            device_datetime = None
+                        # -------------------------------------
+                        # MANUAL EXECUTION CONFIRMED
+                        # -------------------------------------
 
-            try:
-                device_datetime = datetime.strptime(
-                    f"{data.get('date')} {data.get('time')}",
-                    "%Y-%m-%d %H:%M:%S"
-                )
+                        if manual_executions:
 
-                # Convert naive device datetime into timezone-aware datetime
-                if timezone.is_naive(device_datetime):
-                    device_datetime = timezone.make_aware(
-                        device_datetime,
-                        timezone.get_current_timezone()
-                    )
+                            logger.debug(
+                                "MANUAL ON CONFIRMED | " "Asset: %s | Log ID: %s",
+                                asset_code,
+                                manual_executions[0].id,
+                            )
 
-            except (ValueError, TypeError):
-                logger.warning(
-                    "Invalid device timestamp | Event: %s | Date: %s | Time: %s",
-                    event,
-                    data.get("date"),
-                    data.get("time"),
-                )
+                        # -------------------------------------
+                        # AUTOMATIC BATCH EXECUTION
+                        # -------------------------------------
 
+                        elif batch and not manual_pending and previous_state != "ON":
 
-            if valid_transition:
-                operation = transition["operation"]
+                            existing_execution = (
+                                StageBatchEquipmentExecution.objects.select_for_update()
+                                .filter(
+                                    stage_batch=batch,
+                                    equipment=current_equipment,
+                                    operation_name=operation,
+                                    status="RUNNING",
+                                )
+                                .first()
+                            )
 
-                if transition["action"] == "START":
-                    existing_execution = StageBatchEquipmentExecution.objects.filter(
-                        stage_batch=batch,
-                        equipment=equipment,
-                        operation_name=operation,
-                        status="RUNNING",
-                    ).first()
+                            if not existing_execution:
 
-                    if not existing_execution:
-                        StageBatchEquipmentExecution.objects.create(
-                            stage_batch=batch,
-                            equipment=equipment,
-                            operation_name=operation,
-                            start_event=event,
-                            started_at=device_datetime,
-                            status="RUNNING",
-                        )
-                        logger.info(
-                            "%s EXECUTION STARTED | Batch: %s | Equipment: %s",
-                            operation,
-                            batch.batch_number,
-                            equipment.code,
-                        )
+                                StageBatchEquipmentExecution.objects.create(
+                                    stage_batch=batch,
+                                    equipment=current_equipment,
+                                    operation_name=operation,
+                                    start_event=transition_event,
+                                    started_at=status_received_at,
+                                    status="RUNNING",
+                                )
 
-                elif transition["action"] == "END":
-                    execution = (
-                        StageBatchEquipmentExecution.objects.filter(
-                            stage_batch=batch,
-                            equipment=equipment,
-                            operation_name=operation,
-                            status="RUNNING",
-                        )
-                        .order_by("-started_at")
-                        .first()
-                    )
+                                logger.info(
+                                    "%s EXECUTION STARTED | "
+                                    "Batch: %s | Equipment: %s",
+                                    operation,
+                                    batch.batch_number,
+                                    asset_code,
+                                )
 
-                    if execution:
-                        completed_at = device_datetime
-                        execution.end_event = event
-                        execution.completed_at = completed_at
-                        execution.duration_seconds = max(
-                            0,
-                            int((completed_at - execution.started_at).total_seconds()),
-                        )
-                        execution.status = "COMPLETED"
-                        execution.save(
-                            update_fields=[
-                                "end_event",
-                                "completed_at",
-                                "duration_seconds",
-                                "status",
-                                "updated_at",
-                            ]
-                        )
+                            if batch.status in {
+                                "SENT",
+                                "PENDING",
+                            }:
 
-                        StageEquipmentConfig.objects.filter(
+                                batch.status = "RUNNING"
+
+                                if not batch.started_at:
+
+                                    batch.started_at = status_received_at
+
+                                batch.save(
+                                    update_fields=[
+                                        "status",
+                                        "started_at",
+                                        "updated_at",
+                                    ]
+                                )
+
+                    # =========================================
+                    # 19. HANDLE CONFIRMED OFF STATE
+                    # =========================================
+
+                    elif new_state == "OFF":
+
+                        duration_seconds = None
+
+                        # -------------------------------------
+                        # COMPLETE MANUAL EXECUTION RECORDS
+                        # -------------------------------------
+
+                        for manual_execution in manual_executions:
+
+                            if not manual_execution.started_at:
+
+                                logger.warning(
+                                    "MANUAL START TIME MISSING | " "Log ID: %s",
+                                    manual_execution.id,
+                                )
+
+                                continue
+
+                            if status_received_at < manual_execution.started_at:
+
+                                logger.warning(
+                                    "STALE OFF STATUS IGNORED | "
+                                    "Asset: %s | Log ID: %s",
+                                    asset_code,
+                                    manual_execution.id,
+                                )
+
+                                continue
+
+                            manual_duration = max(
+                                0,
+                                int(
+                                    (
+                                        status_received_at - manual_execution.started_at
+                                    ).total_seconds()
+                                ),
+                            )
+
+                            manual_execution.ended_at = status_received_at
+
+                            manual_execution.duration_seconds = manual_duration
+
+                            manual_execution.save(
+                                update_fields=[
+                                    "ended_at",
+                                    "duration_seconds",
+                                ]
+                            )
+
+                            if duration_seconds is None:
+
+                                duration_seconds = manual_duration
+
+                            logger.info(
+                                "MANUAL EXECUTION COMPLETED | "
+                                "Log ID: %s | Asset: %s | "
+                                "Duration: %s seconds",
+                                manual_execution.id,
+                                asset_code,
+                                manual_duration,
+                            )
+
+                        # -------------------------------------
+                        # COMPLETE AUTOMATIC BATCH EXECUTION
+                        # -------------------------------------
+
+                        if batch:
+
+                            execution = (
+                                StageBatchEquipmentExecution.objects.select_for_update()
+                                .filter(
+                                    stage_batch=batch,
+                                    equipment=current_equipment,
+                                    operation_name=operation,
+                                    status="RUNNING",
+                                )
+                                .order_by("-started_at")
+                                .first()
+                            )
+
+                            if (
+                                execution
+                                and execution.started_at
+                                and status_received_at >= execution.started_at
+                            ):
+
+                                execution.end_event = transition_event
+
+                                execution.completed_at = status_received_at
+
+                                execution.duration_seconds = max(
+                                    0,
+                                    int(
+                                        (
+                                            status_received_at - execution.started_at
+                                        ).total_seconds()
+                                    ),
+                                )
+
+                                execution.status = "COMPLETED"
+
+                                execution.save(
+                                    update_fields=[
+                                        "end_event",
+                                        "completed_at",
+                                        "duration_seconds",
+                                        "status",
+                                        "updated_at",
+                                    ]
+                                )
+
+                                if duration_seconds is None:
+
+                                    duration_seconds = execution.duration_seconds
+
+                                logger.info(
+                                    "%s EXECUTION COMPLETED | "
+                                    "Batch: %s | Equipment: %s | "
+                                    "Duration: %s seconds",
+                                    operation,
+                                    batch.batch_number,
+                                    asset_code,
+                                    execution.duration_seconds,
+                                )
+
+                        # -------------------------------------
+                        # CHECK REMAINING OPEN EXECUTIONS
+                        # -------------------------------------
+
+                        unfinished_manual = EquipmentManualExecution.objects.filter(
                             stage=stage,
-                            equipment=equipment,
-                            is_active=True,
-                        ).update(duration_seconds=execution.duration_seconds)
+                            equipment=current_equipment,
+                            action="ON",
+                            ended_at__isnull=True,
+                        ).exists()
 
-                        logger.info(
-                            "%s EXECUTION COMPLETED | Batch: %s | Equipment: %s | Duration: %s s",
-                            
-                            batch.batch_number,
-                            equipment.code,
-                            execution.duration_seconds,
-                        )
-                    else:
-                        logger.warning(
-                            "No running %s execution found | Batch: %s | Equipment: %s",
-                            operation,
-                            batch.batch_number,
-                            equipment.code,
-                        )
+                        unfinished_batch = False
 
-            # # Update overall batch status
-            # if event == "CYCLE_COMPLETED":
-            #     print("++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++")
+                        if batch:
 
-            #     if batch.status in ["SENT", "PENDING", "RUNNING"]:
-            #         batch.status = "COMPLETED"
-            #         batch.completed_at = event_log.received_at
+                            unfinished_batch = (
+                                StageBatchEquipmentExecution.objects.filter(
+                                    stage_batch=batch,
+                                    equipment=current_equipment,
+                                    status="RUNNING",
+                                ).exists()
+                            )
 
-            #         if not batch.started_at:
-            #             batch.started_at = batch.created_at
+                        if unfinished_manual or unfinished_batch:
 
-            #         batch.save(
-            #             update_fields=[
-            #                 "status",
-            #                 "started_at",
-            #                 "completed_at",
-            #                 "updated_at",
-            #             ]
-            #         )
-            #         logger.info("STAGE BATCH COMPLETED | Batch: %s", batch.batch_number)
+                            logger.warning(
+                                "OFF STATE NOT APPLIED | "
+                                "Asset: %s | "
+                                "Unresolved execution exists",
+                                asset_code,
+                            )
 
-            if (
-                valid_transition
-                and transition["action"] == "START"
-                and batch.status == "PENDING"
-            ):
-                batch.status = "RUNNING"
-                if not batch.started_at:
-                    batch.started_at = event_log.received_at
-                batch.save(update_fields=["status", "started_at", "updated_at"])
+                            continue
 
-            logger.info(
-                "STATUS EVENT STORED | Log ID: %s | Event: %s | Batch: %s",
-                event_log.id,
+                        # -------------------------------------
+                        # UPDATE EQUIPMENT CONFIGURATION
+                        # -------------------------------------
+
+                        if previous_state != "OFF" or duration_seconds is not None:
+
+                            config.current_state = "OFF"
+
+                            config.end_time = received_time
+
+                            config.save(
+                                update_fields=[
+                                    "current_state",
+                                    "end_time",
+                                    "updated_at",
+                                ]
+                            )
+
+                            logger.info(
+                                "EQUIPMENT STATE UPDATED | "
+                                "Config ID: %s | Asset: %s | "
+                                "%s -> OFF | Duration: %s",
+                                config.id,
+                                asset_code,
+                                previous_state,
+                                duration_seconds,
+                            )
+
+                    if (
+                        new_state == "ON"
+                        and on_confirmed
+                        and manual_executions
+                        and not batch
+                    ):
+                        finalize.append((pending_on_key, pending_on["request_id"]))
+                    if new_state == "OFF" and off_confirmed:
+                        finalize.append((pending_off_key, pending_off["request_id"]))
+                        if (
+                            matches_pending(pending_on, "ON")
+                            and pending_on.get("request_id")
+                            and pending_on.get("superseded_by_request_id")
+                            == pending_off.get("request_id")
+                            and pending_on.get("superseded_by_off") is True
+                        ):
+                            finalize.append((pending_on_key, pending_on["request_id"]))
+
+                    def finalize_pending(records=tuple(finalize), config_id=config.id):
+                        if not records:
+                            return
+                        try:
+                            with transaction.atomic():
+                                StageEquipmentConfig.objects.select_for_update().get(
+                                    pk=config_id
+                                )
+                                for key, request_id in records:
+                                    current = cache.get(key)
+                                    if (
+                                        isinstance(current, dict)
+                                        and current.get("request_id") == request_id
+                                    ):
+                                        cache.delete(key)
+                                        logger.info(
+                                            "PENDING COMMAND FINALIZED | %s | %s",
+                                            key,
+                                            request_id,
+                                        )
+                        except Exception:
+                            logger.exception(
+                                "PENDING COMMAND FINALIZATION FAILED | Config: %s",
+                                config_id,
+                            )
+
+                    transaction.on_commit(finalize_pending)
+
+                    # =========================================
+                    # 20. STORE LAST PROCESSED STATUS
+                    # =========================================
+
+                    def store_state_timestamp(
+                        key=state_timestamp_key,
+                        timestamp=device_datetime.timestamp(),
+                        state=new_state,
+                    ):
+
+                        try:
+
+                            cache.set(
+                                key,
+                                {
+                                    "timestamp": timestamp,
+                                    "state": state,
+                                },
+                                timeout=86400,
+                            )
+
+                        except Exception:
+
+                            logger.exception(
+                                "Failed to store state timestamp | " "Key: %s",
+                                key,
+                            )
+
+                    transaction.on_commit(store_state_timestamp)
+
+                # =============================================
+                # 21. UPDATE OVERALL BATCH STATUS
+                # =============================================
+
+                if batch:
+
+                    # -----------------------------------------
+                    # CYCLE COMPLETED
+                    # -----------------------------------------
+
+                    if event == "CYCLE_COMPLETED":
+
+                        if batch.status in {
+                            "SENT",
+                            "PENDING",
+                            "RUNNING",
+                        }:
+
+                            batch.status = "COMPLETED"
+
+                            batch.completed_at = status_received_at
+
+                            if not batch.started_at:
+
+                                batch.started_at = batch.created_at
+
+                            batch.save(
+                                update_fields=[
+                                    "status",
+                                    "started_at",
+                                    "completed_at",
+                                    "updated_at",
+                                ]
+                            )
+
+                            logger.info(
+                                "STAGE BATCH COMPLETED | Batch: %s",
+                                batch.batch_number,
+                            )
+
+                    # -----------------------------------------
+                    # CYCLE ABORTED / RECOVERY BLOCKED
+                    # -----------------------------------------
+
+                    elif event in {
+                        "CYCLE_ABORTED",
+                        "RECOVERY_BLOCKED",
+                    }:
+
+                        if batch.status in {
+                            "SENT",
+                            "PENDING",
+                            "RUNNING",
+                        }:
+
+                            batch.status = "STOPPED"
+
+                            batch.completed_at = status_received_at
+
+                            batch.save(
+                                update_fields=[
+                                    "status",
+                                    "completed_at",
+                                    "updated_at",
+                                ]
+                            )
+
+                            logger.info(
+                                "STAGE BATCH STOPPED | " "Batch: %s | Event: %s",
+                                batch.batch_number,
+                                event,
+                            )
+
+                # =============================================
+                # 22. FINAL STATUS LOG
+                # =============================================
+
+                logger.info(
+                    "STATUS EVENT STORED | "
+                    "Log ID: %s | Controller: %s | "
+                    "Event: %s | Batch: %s | Transitions: %s",
+                    event_log.id,
+                    controller_id,
+                    event,
+                    (batch.batch_number if batch else "NO_ACTIVE_BATCH"),
+                    len(transitions),
+                )
+
+        except Exception:
+
+            logger.exception(
+                "STATUS MESSAGE PROCESSING FAILED | " "Controller: %s | Event: %s",
+                controller_id,
                 event,
-                batch.batch_number,
             )
-
-            # if event == "CYCLE_ABORTED":
-            #     print("--------------------------------------------------------------------------------------------------")
-            #     if batch.status in ["PENDING","RUNNING"]:
-            #         batch.status = "STOPPED"
-            #         batch.completed_at = event_log.received_at
-
-            #         batch.save(
-            #             update_fields=["status","completed_at","updated_at"]
-            #         )
-            #         logger.info("STAGE BATCH ABORTED | Batch: %s", batch.batch_number)
-
-    
 
     # ------------------------------------------------------------------
     # POWER Handler  ←  METHOD
@@ -966,7 +2226,7 @@ class MQTTService:
     # ------------------------------------------------------------------
     # ALERT Handler
     # ------------------------------------------------------------------
-    
+
     def handle_alert_message(self, topic, payload, controller_id):
 
         try:
@@ -1140,7 +2400,6 @@ class MQTTService:
                 controller_id,
             )
 
-
     # ------------------------------------------------------------------
     #                               Main message router
     # ------------------------------------------------------------------
@@ -1151,12 +2410,16 @@ class MQTTService:
 
         topic_parts = topic.split("/")
 
-        if len(topic_parts) != 4 or topic_parts[0:2] != ["aquapod", "test"]:
+        if len(topic_parts) < 4 or topic_parts[0:2] != ["aquapod", "test"]:
             logger.warning("Unknown MQTT topic received: %s", topic)
             return
 
         controller_id = topic_parts[2]
-        message_type = topic_parts[3].lower()
+
+        if topic_parts[3].lower() == "completion":
+            message_type = "completion_ack"
+        else:
+            message_type = topic_parts[3].lower()
 
         logger.info(
             "MQTT MESSAGE RECEIVED | Controller: %s | Type: %s | Payload: %s",
@@ -1165,47 +2428,138 @@ class MQTTService:
             payload,
         )
 
-        if message_type == "ack":
+        # =====================================================
+        #                COMPLETION ACK
+        # =====================================================
+
+        if message_type == "completion_ack":
+
+            print(
+                "\n========== COMPLETION ACK RECEIVED ==========",
+                flush=True,
+            )
+
+            print(f"Topic         : {topic}", flush=True)
+            print(f"Controller ID : {controller_id}", flush=True)
+
+            try:
+                data = (
+                    json.loads(payload)
+                    if isinstance(payload, (str, bytes))
+                    else payload
+                )
+
+                print(
+                    "Payload       :",
+                    json.dumps(data, indent=4, default=str),
+                    flush=True,
+                )
+
+            except (json.JSONDecodeError, TypeError, UnicodeDecodeError):
+
+                print(f"Raw Payload   : {payload}", flush=True)
+
+            print(
+                "=============================================\n",
+                flush=True,
+            )
+
             self.handle_ack_message(
                 topic=topic,
                 payload=payload,
                 controller_id=controller_id,
             )
-            logger.info("CONTROLLER ACK RECEIVED | %s", controller_id)
+
+        # =====================================================
+        #                     NORMAL ACK
+        # =====================================================
+
+        elif message_type == "ack":
+
+            self.handle_ack_message(
+                topic=topic,
+                payload=payload,
+                controller_id=controller_id,
+            )
+
+            logger.info(
+                "CONTROLLER ACK RECEIVED | %s",
+                controller_id,
+            )
+
+        # =====================================================
+        #                        STATUS
+        # =====================================================
 
         elif message_type == "status":
+
             self.handle_status_message(
                 topic=topic,
                 payload=payload,
                 controller_id=controller_id,
             )
-            logger.info("CONTROLLER STATUS RECEIVED | %s", controller_id)
+
+            logger.info(
+                "CONTROLLER STATUS RECEIVED | %s",
+                controller_id,
+            )
+
+        # =====================================================
+        #                         ALERT
+        # =====================================================
 
         elif message_type == "alert":
+
             self.handle_alert_message(
                 topic=topic,
                 payload=payload,
                 controller_id=controller_id,
             )
-            logger.info("CONTROLLER ALERT PROCESSED | %s", controller_id)
+
+            logger.info(
+                "CONTROLLER ALERT PROCESSED | %s",
+                controller_id,
+            )
+
+        # =====================================================
+        #                         POWER
+        # =====================================================
 
         elif message_type == "power":
+
             self.handle_power_message(
                 topic=topic,
                 payload=payload,
                 controller_id=controller_id,
             )
-            logger.info("CONTROLLER POWER RECEIVED | %s", controller_id)
+
+            logger.info(
+                "CONTROLLER POWER RECEIVED | %s",
+                controller_id,
+            )
+
+        # =====================================================
+        #                       HEARTBEAT
+        # =====================================================
 
         elif message_type == "heartbeat":
+
             self.handle_heartbeat_message(
                 payload=payload,
                 controller_id=controller_id,
             )
-            logger.info("CONTROLLER HEARTBEAT RECEIVED | %s", controller_id)
+
+            logger.info(
+                "CONTROLLER HEARTBEAT RECEIVED | %s",
+                controller_id,
+            )
 
         else:
-            logger.warning("Unsupported MQTT message type: %s", message_type)
+
+            logger.warning(
+                "Unsupported MQTT message type: %s",
+                message_type,
+            )
 
     # ------------------------------------------------------------------
     #                               Properties

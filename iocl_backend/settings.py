@@ -218,6 +218,21 @@ REDIS_URL = (
     else f"redis://{REDIS_HOST}:{REDIS_PORT}/{REDIS_DB}"
 )
 
+# ============================================================
+# Django Cache Configuration
+# ============================================================
+
+CACHES = {
+    "default": {
+        "BACKEND": "django.core.cache.backends.redis.RedisCache",
+        "LOCATION": REDIS_URL,
+        "TIMEOUT": 300,
+        "OPTIONS": {
+            "socket_connect_timeout": 5,
+            "socket_timeout": 5,
+        },
+    }
+}
 
 # MQTT CONFIGURATION
 
