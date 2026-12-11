@@ -849,10 +849,6 @@ class MotorOnView(APIView):
         from django.core.cache import cache
         from treatment_process.models import StageBatch
 
-        # ==================================================
-        # 1. GET EQUIPMENT
-        # ==================================================
-
         equipment = get_object_or_404(
             Equipment.objects.select_related("equipment_type"),
             id=equipment_id,
@@ -870,10 +866,7 @@ class MotorOnView(APIView):
 
         equipment_type = equipment.equipment_type.name.lower()
 
-        if (
-            "motor" not in equipment_type
-            and "pump" not in equipment_type
-        ):
+        if "motor" not in equipment_type and "pump" not in equipment_type:
 
             return Response(
                 {
@@ -883,13 +876,7 @@ class MotorOnView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        # ==================================================
-        # 2. VALIDATE REQUEST
-        # ==================================================
-
-        serializer = EquipmentOnOffSerializer(
-            data=request.data
-        )
+        serializer = EquipmentOnOffSerializer(data=request.data)
 
         serializer.is_valid(raise_exception=True)
 
@@ -910,26 +897,16 @@ class MotorOnView(APIView):
             id=stage_id,
         )
 
-        # ==================================================
-        # 3. VALIDATE ASSET AND CONTROLLER
-        # ==================================================
+        asset_id = str(equipment.code or "").strip()
 
-        asset_id = str(
-            equipment.code or ""
-        ).strip()
-
-        controller_id = str(
-            stage.controller_id or ""
-        ).strip()
+        controller_id = str(stage.controller_id or "").strip()
 
         if not asset_id or not controller_id:
 
             return Response(
                 {
                     "success": False,
-                    "detail": (
-                        "Asset or controller ID is not configured."
-                    ),
+                    "detail": ("Asset or controller ID is not configured."),
                 },
                 status=status.HTTP_400_BAD_REQUEST,
             )
@@ -938,45 +915,22 @@ class MotorOnView(APIView):
 
         asset_code = asset_id.casefold()
 
-        command_topic = (
-            f"aquapod/test/{controller_id}/asset/set"
-        )
+        command_topic = f"aquapod/test/{controller_id}/asset/set"
 
-        # ==================================================
-        # 4. PREPARE CACHE KEYS
-        # ==================================================
+        pending_key = f"mqtt_pending:" f"{controller_code}:{asset_code}"
 
-        pending_key = (
-            f"mqtt_pending:"
-            f"{controller_code}:{asset_code}"
-        )
+        pending_off_key = f"mqtt_pending:" f"{controller_code}:{asset_code}:OFF"
 
-        pending_off_key = (
-            f"mqtt_pending:"
-            f"{controller_code}:{asset_code}:OFF"
-        )
+        enable_ack_key = f"mqtt_ack:" f"{controller_code}:ENABLE:{asset_code}"
 
-        enable_ack_key = (
-            f"mqtt_ack:"
-            f"{controller_code}:ENABLE:{asset_code}"
-        )
-
-        on_ack_key = (
-            f"mqtt_ack:"
-            f"{controller_code}:ON:{asset_code}"
-        )
+        on_ack_key = f"mqtt_ack:" f"{controller_code}:ON:{asset_code}"
 
         request_id = uuid.uuid4().hex
-
-        # ==================================================
-        # 5. VALIDATE EQUIPMENT CONFIGURATION
-        # ==================================================
 
         with transaction.atomic():
 
             config = (
-                StageEquipmentConfig.objects
-                .select_for_update()
+                StageEquipmentConfig.objects.select_for_update()
                 .filter(
                     equipment=equipment,
                     stage=stage,
@@ -989,9 +943,7 @@ class MotorOnView(APIView):
                 return Response(
                     {
                         "success": False,
-                        "detail": (
-                            "Equipment configuration does not exist."
-                        ),
+                        "detail": ("Equipment configuration does not exist."),
                     },
                     status=status.HTTP_400_BAD_REQUEST,
                 )
@@ -1001,9 +953,7 @@ class MotorOnView(APIView):
                 return Response(
                     {
                         "success": False,
-                        "detail": (
-                            "Equipment configuration is inactive."
-                        ),
+                        "detail": ("Equipment configuration is inactive."),
                     },
                     status=status.HTTP_400_BAD_REQUEST,
                 )
@@ -1014,8 +964,7 @@ class MotorOnView(APIView):
                     {
                         "success": False,
                         "detail": (
-                            f"Motor is unavailable due to "
-                            f"{config.status} status."
+                            f"Motor is unavailable due to " f"{config.status} status."
                         ),
                         "data": {
                             "config_id": config.id,
@@ -1025,13 +974,8 @@ class MotorOnView(APIView):
                     status=status.HTTP_409_CONFLICT,
                 )
 
-            # ==============================================
-            # CHECK EXISTING MANUAL EXECUTION
-            # ==============================================
-
             existing_log = (
-                EquipmentManualExecution.objects
-                .select_for_update()
+                EquipmentManualExecution.objects.select_for_update()
                 .filter(
                     equipment=equipment,
                     stage=stage,
@@ -1050,11 +994,7 @@ class MotorOnView(APIView):
                         "detail": "Motor is already ON.",
                         "data": {
                             "config_id": config.id,
-                            "log_id": (
-                                existing_log.id
-                                if existing_log
-                                else None
-                            ),
+                            "log_id": (existing_log.id if existing_log else None),
                             "current_state": config.current_state,
                         },
                     },
@@ -1078,10 +1018,6 @@ class MotorOnView(APIView):
                     status=status.HTTP_409_CONFLICT,
                 )
 
-            # ==============================================
-            # CHECK AUTOMATIC BATCH
-            # ==============================================
-
             active_batch = StageBatch.objects.filter(
                 stage=stage,
                 status__in=[
@@ -1104,10 +1040,6 @@ class MotorOnView(APIView):
                     status=status.HTTP_409_CONFLICT,
                 )
 
-            # ==============================================
-            # 6. PREPARE PENDING COMMAND
-            # ==============================================
-
             pending_data = {
                 "request_id": request_id,
                 "equipment_id": equipment.id,
@@ -1128,18 +1060,43 @@ class MotorOnView(APIView):
 
             try:
 
-                # Do not start while an OFF command
-                # is awaiting confirmation.
+                availability = self._get_controller_availability(controller_id)
+                if availability != "ONLINE":
+                    return Response(
+                        {
+                            "success": False,
+                            "detail": "Equipment is unavailable. Check the power supply and network connection.",
+                            "data": {
+                                "controller_status": availability,
+                                "error_code": "CONTROLLER_UNAVAILABLE",
+                                "power_loss_confirmed": False,
+                                "on_command_sent": False,
+                            },
+                        },
+                        status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    )
 
-                if cache.get(pending_off_key):
+                pending_off = cache.get(pending_off_key)
+
+                if pending_off:
+
+                    pending_off_details = (
+                        pending_off if isinstance(pending_off, dict) else {}
+                    )
 
                     return Response(
                         {
                             "success": False,
-                            "detail": (
-                                "An OFF command is pending "
-                                "confirmation."
-                            ),
+                            "detail": "An OFF command is pending confirmation.",
+                            "data": {
+                                "request_id": pending_off_details.get("request_id"),
+                                "command_status": pending_off_details.get(
+                                    "command_status"
+                                ),
+                                "phase": pending_off_details.get("phase"),
+                                "requested_at": pending_off_details.get("requested_at"),
+                                "physical_state_confirmed": False,
+                            },
                         },
                         status=status.HTTP_409_CONFLICT,
                     )
@@ -1152,36 +1109,25 @@ class MotorOnView(APIView):
 
                 if not registered:
 
-                    existing_pending = cache.get(
-                        pending_key
-                    )
+                    existing_pending = cache.get(pending_key)
 
                     existing_pending = (
-                        existing_pending
-                        if isinstance(existing_pending, dict)
-                        else {}
+                        existing_pending if isinstance(existing_pending, dict) else {}
                     )
 
                     return Response(
                         {
                             "success": False,
                             "detail": (
-                                "A motor command is already "
-                                "pending confirmation."
+                                "A motor command is already " "pending confirmation."
                             ),
                             "data": {
-                                "request_id": existing_pending.get(
-                                    "request_id"
-                                ),
+                                "request_id": existing_pending.get("request_id"),
                                 "command_status": existing_pending.get(
                                     "command_status"
                                 ),
-                                "phase": existing_pending.get(
-                                    "phase"
-                                ),
-                                "requested_at": existing_pending.get(
-                                    "requested_at"
-                                ),
+                                "phase": existing_pending.get("phase"),
+                                "requested_at": existing_pending.get("requested_at"),
                             },
                         },
                         status=status.HTTP_409_CONFLICT,
@@ -1201,52 +1147,35 @@ class MotorOnView(APIView):
                 return Response(
                     {
                         "success": False,
-                        "detail": (
-                            "Unable to prepare motor command."
-                        ),
+                        "detail": ("Unable to prepare motor command."),
                     },
                     status=status.HTTP_503_SERVICE_UNAVAILABLE,
                 )
-
-        # ==================================================
-        # 7. PREPARE ENABLE COMMAND
-        # ==================================================
 
         enable_payload = {
             "asset_id": asset_id,
             "command": "ENABLE",
         }
 
-        # ==================================================
-        # 8. PUBLISH ENABLE COMMAND
-        # ==================================================
-
         try:
 
             with transaction.atomic():
 
-                config = (
-                    StageEquipmentConfig.objects
-                    .select_for_update()
-                    .get(id=config.id)
+                config = StageEquipmentConfig.objects.select_for_update().get(
+                    id=config.id
                 )
 
-                current_pending = cache.get(
-                    pending_key
-                )
+                current_pending = cache.get(pending_key)
 
                 if (
                     not isinstance(current_pending, dict)
-                    or current_pending.get("request_id")
-                    != request_id
+                    or current_pending.get("request_id") != request_id
                 ):
 
                     return Response(
                         {
                             "success": False,
-                            "detail": (
-                                "Pending ON command is no longer valid."
-                            ),
+                            "detail": ("Pending ON command is no longer valid."),
                         },
                         status=status.HTTP_409_CONFLICT,
                     )
@@ -1269,8 +1198,7 @@ class MotorOnView(APIView):
                         {
                             "success": False,
                             "detail": (
-                                "Motor start request was cancelled "
-                                "before ENABLE."
+                                "Motor start request was cancelled " "before ENABLE."
                             ),
                         },
                         status=status.HTTP_409_CONFLICT,
@@ -1281,9 +1209,7 @@ class MotorOnView(APIView):
                 current_pending.update(
                     {
                         "phase": "ENABLE_SENT",
-                        "enable_sent_at": (
-                            enable_sent_at.isoformat()
-                        ),
+                        "enable_sent_at": (enable_sent_at.isoformat()),
                     }
                 )
 
@@ -1310,16 +1236,13 @@ class MotorOnView(APIView):
                     return Response(
                         {
                             "success": False,
-                            "detail": (
-                                "MQTT worker is not available."
-                            ),
+                            "detail": ("MQTT worker is not available."),
                         },
                         status=status.HTTP_503_SERVICE_UNAVAILABLE,
                     )
 
             logger.info(
-                "MOTOR ENABLE COMMAND QUEUED | "
-                "Asset: %s | Request ID: %s",
+                "MOTOR ENABLE COMMAND QUEUED | " "Asset: %s | Request ID: %s",
                 asset_id,
                 request_id,
             )
@@ -1334,9 +1257,7 @@ class MotorOnView(APIView):
             return Response(
                 {
                     "success": False,
-                    "detail": (
-                        "ENABLE command delivery is uncertain."
-                    ),
+                    "detail": ("ENABLE command delivery is uncertain."),
                     "data": {
                         "request_id": request_id,
                         "command_status": "UNKNOWN",
@@ -1345,10 +1266,6 @@ class MotorOnView(APIView):
                 status=status.HTTP_503_SERVICE_UNAVAILABLE,
             )
 
-        # ==================================================
-        # 9. WAIT FOR ENABLE ACK
-        # ==================================================
-
         enable_ack = self._wait_for_ack(
             cache_key=enable_ack_key,
             controller_id=controller_id,
@@ -1356,29 +1273,46 @@ class MotorOnView(APIView):
             stage_id=stage.id,
             command="ENABLE",
             sent_at=enable_sent_at,
-            timeout_seconds=3,
+            timeout_seconds=2,
         )
 
         if not enable_ack:
+
+            cleared = self._release_pending(
+                pending_key,
+                request_id,
+                config.id,
+                enable_only=True,
+            )
+            availability = self._get_controller_availability(controller_id)
 
             return Response(
                 {
                     "success": False,
                     "detail": (
-                        "ENABLE ACK was not received. "
-                        "ON command was not sent."
+                        "Equipment is not responding. Please check the power "
+                        "supply and network connection. ON command was not sent."
                     ),
                     "data": {
                         "request_id": request_id,
-                        "command_status": "UNKNOWN",
+                        "config_id": config.id,
+                        "equipment_id": equipment.id,
+                        "equipment_code": asset_id,
+                        "action": "ON",
+                        "controller_status": (
+                            "UNRESPONSIVE" if availability == "ONLINE" else availability
+                        ),
+                        "error_code": "ENABLE_ACK_TIMEOUT",
+                        "command_status": "ENABLE_TIMEOUT",
+                        "enable_acknowledged": False,
+                        "on_command_sent": False,
+                        "pending_command_cleared": cleared,
+                        "power_loss_confirmed": False,
+                        "physical_state_confirmed": False,
                     },
                 },
-                status=status.HTTP_504_GATEWAY_TIMEOUT,
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
             )
-
-        # ==================================================
-        # 10. HANDLE REJECTED ENABLE ACK
-        # ==================================================
 
         if not enable_ack.get("accepted"):
 
@@ -1391,58 +1325,42 @@ class MotorOnView(APIView):
             return Response(
                 {
                     "success": False,
-                    "detail": (
-                        "Controller rejected ENABLE command."
-                    ),
+                    "detail": ("Controller rejected ENABLE command."),
                     "data": enable_ack,
                 },
                 status=status.HTTP_409_CONFLICT,
             )
 
         logger.info(
-            "ENABLE ACK ACCEPTED | "
-            "Asset: %s | Request ID: %s",
+            "ENABLE ACK ACCEPTED | " "Asset: %s | Request ID: %s",
             asset_id,
             request_id,
         )
-
-        # ==================================================
-        # 11. RECHECK CONFIGURATION BEFORE ON
-        # ==================================================
 
         try:
 
             with transaction.atomic():
 
-                config = (
-                    StageEquipmentConfig.objects
-                    .select_for_update()
-                    .get(id=config.id)
+                config = StageEquipmentConfig.objects.select_for_update().get(
+                    id=config.id
                 )
 
-                current_pending = cache.get(
-                    pending_key
-                )
+                current_pending = cache.get(pending_key)
 
                 if (
                     not isinstance(current_pending, dict)
-                    or current_pending.get("request_id")
-                    != request_id
+                    or current_pending.get("request_id") != request_id
                 ):
 
                     return Response(
                         {
                             "success": False,
-                            "detail": (
-                                "Pending ON command is no longer valid."
-                            ),
+                            "detail": ("Pending ON command is no longer valid."),
                         },
                         status=status.HTTP_409_CONFLICT,
                     )
 
-                off_pending = cache.get(
-                    pending_off_key
-                )
+                off_pending = cache.get(pending_off_key)
 
                 active_batch = StageBatch.objects.filter(
                     stage=stage,
@@ -1453,14 +1371,12 @@ class MotorOnView(APIView):
                     ],
                 ).exists()
 
-                open_execution = (
-                    EquipmentManualExecution.objects.filter(
-                        equipment=equipment,
-                        stage=stage,
-                        action="ON",
-                        ended_at__isnull=True,
-                    ).exists()
-                )
+                open_execution = EquipmentManualExecution.objects.filter(
+                    equipment=equipment,
+                    stage=stage,
+                    action="ON",
+                    ended_at__isnull=True,
+                ).exists()
 
                 if (
                     not config.is_active
@@ -1490,9 +1406,24 @@ class MotorOnView(APIView):
                         status=status.HTTP_409_CONFLICT,
                     )
 
-                # ==========================================
-                # 12. PREPARE ON COMMAND
-                # ==========================================
+                availability = self._get_controller_availability(controller_id)
+                if availability != "ONLINE":
+                    cleared = self._release_pending(
+                        pending_key, request_id, config.id, enable_only=True
+                    )
+                    return Response(
+                        {
+                            "success": False,
+                            "detail": "Controller unavailable. ON command was not sent.",
+                            "data": {
+                                "controller_status": availability,
+                                "pending_command_cleared": cleared,
+                                "on_command_sent": False,
+                                "power_loss_confirmed": False,
+                            },
+                        },
+                        status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    )
 
                 cache.delete(on_ack_key)
 
@@ -1502,15 +1433,9 @@ class MotorOnView(APIView):
                     {
                         "phase": "ON_SENT",
                         "command_status": "PENDING",
-                        "enable_ack_received_at": (
-                            enable_ack.get("received_at")
-                        ),
-                        "enable_ack_event_log_id": (
-                            enable_ack.get("event_log_id")
-                        ),
-                        "on_sent_at": (
-                            on_sent_at.isoformat()
-                        ),
+                        "enable_ack_received_at": (enable_ack.get("received_at")),
+                        "enable_ack_event_log_id": (enable_ack.get("event_log_id")),
+                        "on_sent_at": (on_sent_at.isoformat()),
                     }
                 )
 
@@ -1519,10 +1444,6 @@ class MotorOnView(APIView):
                     current_pending,
                     timeout=120,
                 )
-
-                # ==========================================
-                # 13. PUBLISH ON COMMAND
-                # ==========================================
 
                 on_payload = {
                     "asset_id": asset_id,
@@ -1546,16 +1467,13 @@ class MotorOnView(APIView):
                     return Response(
                         {
                             "success": False,
-                            "detail": (
-                                "MQTT worker unavailable for ON."
-                            ),
+                            "detail": ("MQTT worker unavailable for ON."),
                         },
                         status=status.HTTP_503_SERVICE_UNAVAILABLE,
                     )
 
             logger.info(
-                "MOTOR ON COMMAND QUEUED | "
-                "Asset: %s | Request ID: %s",
+                "MOTOR ON COMMAND QUEUED | " "Asset: %s | Request ID: %s",
                 asset_id,
                 request_id,
             )
@@ -1570,9 +1488,7 @@ class MotorOnView(APIView):
             return Response(
                 {
                     "success": False,
-                    "detail": (
-                        "ON command delivery is uncertain."
-                    ),
+                    "detail": ("ON command delivery is uncertain."),
                     "data": {
                         "request_id": request_id,
                         "command_status": "UNKNOWN",
@@ -1581,10 +1497,6 @@ class MotorOnView(APIView):
                 status=status.HTTP_503_SERVICE_UNAVAILABLE,
             )
 
-        # ==================================================
-        # 14. WAIT FOR ON ACK
-        # ==================================================
-
         on_ack = self._wait_for_ack(
             cache_key=on_ack_key,
             controller_id=controller_id,
@@ -1592,7 +1504,7 @@ class MotorOnView(APIView):
             stage_id=stage.id,
             command="ON",
             sent_at=on_sent_at,
-            timeout_seconds=5,
+            timeout_seconds=2,
         )
 
         if not on_ack:
@@ -1615,10 +1527,6 @@ class MotorOnView(APIView):
                 status=status.HTTP_504_GATEWAY_TIMEOUT,
             )
 
-        # ==================================================
-        # 15. HANDLE REJECTED ON ACK
-        # ==================================================
-
         if not on_ack.get("accepted"):
 
             self._release_pending(
@@ -1630,17 +1538,11 @@ class MotorOnView(APIView):
             return Response(
                 {
                     "success": False,
-                    "detail": (
-                        "Controller rejected ON command."
-                    ),
+                    "detail": ("Controller rejected ON command."),
                     "data": on_ack,
                 },
                 status=status.HTTP_409_CONFLICT,
             )
-
-        # ==================================================
-        # 16. RECORD ACCEPTED ON ACK
-        # ==================================================
 
         superseded = False
 
@@ -1648,23 +1550,15 @@ class MotorOnView(APIView):
 
             with transaction.atomic():
 
-                config = (
-                    StageEquipmentConfig.objects
-                    .select_for_update()
-                    .get(id=config.id)
+                config = StageEquipmentConfig.objects.select_for_update().get(
+                    id=config.id
                 )
 
-                current_pending = cache.get(
-                    pending_key
-                )
-
-                # Update only the matching pending request.
-                # Do not recreate a finalized request.
+                current_pending = cache.get(pending_key)
 
                 if (
                     isinstance(current_pending, dict)
-                    and current_pending.get("request_id")
-                    == request_id
+                    and current_pending.get("request_id") == request_id
                 ):
 
                     superseded = bool(
@@ -1675,33 +1569,17 @@ class MotorOnView(APIView):
                     current_pending.update(
                         {
                             "phase": (
-                                "ON_SUPERSEDED"
-                                if superseded
-                                else "ON_ACKNOWLEDGED"
+                                "ON_SUPERSEDED" if superseded else "ON_ACKNOWLEDGED"
                             ),
                             "command_status": (
-                                "SUPERSEDED"
-                                if superseded
-                                else "ACKNOWLEDGED"
+                                "SUPERSEDED" if superseded else "ACKNOWLEDGED"
                             ),
-                            "ack_status": on_ack.get(
-                                "status"
-                            ),
-                            "ack_reason": on_ack.get(
-                                "reason"
-                            ),
-                            "ack_timestamp": on_ack.get(
-                                "timestamp"
-                            ),
-                            "ack_received_at": on_ack.get(
-                                "received_at"
-                            ),
-                            "ack_received_timestamp": on_ack.get(
-                                "received_timestamp"
-                            ),
-                            "ack_event_log_id": on_ack.get(
-                                "event_log_id"
-                            ),
+                            "ack_status": on_ack.get("status"),
+                            "ack_reason": on_ack.get("reason"),
+                            "ack_timestamp": on_ack.get("timestamp"),
+                            "ack_received_at": on_ack.get("received_at"),
+                            "ack_received_timestamp": on_ack.get("received_timestamp"),
+                            "ack_event_log_id": on_ack.get("event_log_id"),
                         }
                     )
 
@@ -1718,8 +1596,7 @@ class MotorOnView(APIView):
         except Exception:
 
             logger.exception(
-                "Failed to record acknowledged ON | "
-                "Asset: %s | Request ID: %s",
+                "Failed to record acknowledged ON | " "Asset: %s | Request ID: %s",
                 asset_id,
                 request_id,
             )
@@ -1741,10 +1618,6 @@ class MotorOnView(APIView):
                 status=status.HTTP_503_SERVICE_UNAVAILABLE,
             )
 
-        # ==================================================
-        # 17. REFRESH DATABASE CONFIGURATION
-        # ==================================================
-
         config.refresh_from_db()
 
         logger.info(
@@ -1756,10 +1629,6 @@ class MotorOnView(APIView):
             request.user.id,
             request_id,
         )
-
-        # ==================================================
-        # 18. HANDLE SUPERSEDED ON REQUEST
-        # ==================================================
 
         if superseded:
 
@@ -1782,22 +1651,10 @@ class MotorOnView(APIView):
                 status=status.HTTP_409_CONFLICT,
             )
 
-        # ==================================================
-        # 19. RETURN ACKNOWLEDGED RESPONSE
-        # ==================================================
-        #
-        # Physical equipment state and manual execution
-        # records are updated by confirmed STATUS processing.
-        #
-        # ==================================================
-
         return Response(
             {
                 "success": True,
-                "message": (
-                    "Motor ON command acknowledged "
-                    "by the controller."
-                ),
+                "message": ("Motor ON command acknowledged " "by the controller."),
                 "data": {
                     "request_id": request_id,
                     "config_id": config.id,
@@ -1806,20 +1663,14 @@ class MotorOnView(APIView):
                         "id": equipment.id,
                         "name": equipment.name,
                         "code": equipment.code,
-                        "equipment_type": (
-                            equipment.equipment_type.name
-                        ),
+                        "equipment_type": (equipment.equipment_type.name),
                     },
                     "action": "ON",
                     "current_state": config.current_state,
                     "status": config.status,
                     "command_status": "ACKNOWLEDGED",
-                    "enable_ack_status": enable_ack.get(
-                        "status"
-                    ),
-                    "on_ack_status": on_ack.get(
-                        "status"
-                    ),
+                    "enable_ack_status": enable_ack.get("status"),
+                    "on_ack_status": on_ack.get("status"),
                     "on_command_acknowledged": True,
                     "physical_state_confirmed": False,
                     "stage": {
@@ -1831,20 +1682,12 @@ class MotorOnView(APIView):
                         "ENABLE",
                         "ON",
                     ],
-                    "controller_timestamp": on_ack.get(
-                        "timestamp"
-                    ),
-                    "ack_received_at": on_ack.get(
-                        "received_at"
-                    ),
+                    "controller_timestamp": on_ack.get("controller_timestamp"),
+                    "ack_received_at": on_ack.get("received_at"),
                 },
             },
             status=status.HTTP_202_ACCEPTED,
         )
-
-    # ======================================================
-    # WAIT FOR CONTROLLER ACK
-    # ======================================================
 
     def _wait_for_ack(
         self,
@@ -1854,7 +1697,7 @@ class MotorOnView(APIView):
         stage_id,
         command,
         sent_at,
-        timeout_seconds=5,
+        timeout_seconds=2,
     ):
 
         import time
@@ -1862,23 +1705,18 @@ class MotorOnView(APIView):
         from django.core.cache import cache
         from django.utils.dateparse import parse_datetime
 
-        deadline = (
-            time.monotonic() + timeout_seconds
-        )
+        deadline = time.monotonic() + timeout_seconds
 
         while time.monotonic() < deadline:
 
             try:
 
-                ack_data = cache.get(
-                    cache_key
-                )
+                ack_data = cache.get(cache_key)
 
             except Exception:
 
                 logger.exception(
-                    "ACK cache read failed | "
-                    "Controller: %s | Asset: %s",
+                    "ACK cache read failed | " "Controller: %s | Asset: %s",
                     controller_id,
                     asset_id,
                 )
@@ -1887,31 +1725,23 @@ class MotorOnView(APIView):
 
             if isinstance(ack_data, dict):
 
-                ack_controller = str(
-                    ack_data.get("controller_id") or ""
-                ).strip().casefold()
+                ack_controller = (
+                    str(ack_data.get("controller_id") or "").strip().casefold()
+                )
 
-                ack_asset = str(
-                    ack_data.get("asset_id") or ""
-                ).strip().casefold()
+                ack_asset = str(ack_data.get("asset_id") or "").strip().casefold()
 
-                ack_command = str(
-                    ack_data.get("command") or ""
-                ).strip().upper()
+                ack_command = str(ack_data.get("command") or "").strip().upper()
 
                 ack_received_at = None
 
                 try:
 
-                    received_value = ack_data.get(
-                        "received_at"
-                    )
+                    received_value = ack_data.get("received_at")
 
                     if received_value:
 
-                        ack_received_at = parse_datetime(
-                            received_value
-                        )
+                        ack_received_at = parse_datetime(received_value)
 
                 except (TypeError, ValueError):
 
@@ -1940,7 +1770,7 @@ class MotorOnView(APIView):
 
                     return ack_data
 
-            time.sleep(0.1)
+            time.sleep(0.05)
 
         logger.warning(
             "%s ACK TIMEOUT | Controller: %s | Asset: %s",
@@ -1951,15 +1781,12 @@ class MotorOnView(APIView):
 
         return None
 
-    # ======================================================
-    # RELEASE MATCHING PENDING COMMAND
-    # ======================================================
-
     def _release_pending(
         self,
         pending_key,
         request_id,
         config_id,
+        enable_only=False,
     ):
 
         from django.core.cache import cache
@@ -1969,8 +1796,7 @@ class MotorOnView(APIView):
             with transaction.atomic():
 
                 config = (
-                    StageEquipmentConfig.objects
-                    .select_for_update()
+                    StageEquipmentConfig.objects.select_for_update()
                     .filter(id=config_id)
                     .first()
                 )
@@ -1979,23 +1805,26 @@ class MotorOnView(APIView):
 
                     return False
 
-                pending = cache.get(
-                    pending_key
-                )
+                pending = cache.get(pending_key)
 
                 if (
                     isinstance(pending, dict)
-                    and pending.get("request_id")
-                    == request_id
+                    and pending.get("request_id") == request_id
                 ):
 
-                    cache.delete(
-                        pending_key
-                    )
+                    if enable_only and (
+                        pending.get("phase") not in ("ENABLE_PENDING", "ENABLE_SENT")
+                        or pending.get("on_sent_at") is not None
+                        or pending.get("command") != "ON"
+                        or pending.get("config_id") != config_id
+                        or pending.get("superseded_by_off")
+                    ):
+                        return False
+
+                    cache.delete(pending_key)
 
                     logger.info(
-                        "PENDING COMMAND RELEASED | "
-                        "Request ID: %s",
+                        "PENDING COMMAND RELEASED | " "Request ID: %s",
                         request_id,
                     )
 
@@ -2004,16 +1833,34 @@ class MotorOnView(APIView):
         except Exception:
 
             logger.exception(
-                "Failed to release pending command | "
-                "Request ID: %s",
+                "Failed to release pending command | " "Request ID: %s",
                 request_id,
             )
 
         return False
 
-# ==========================================================
-#                   MOTOR OFF VIEW
-# ==========================================================
+    def _get_controller_availability(self, controller_id):
+        import redis
+        from django.conf import settings
+
+        try:
+            with redis.Redis.from_url(
+                settings.REDIS_URL,
+                decode_responses=True,
+                socket_connect_timeout=1,
+                socket_timeout=1,
+            ) as client:
+                value = client.get(
+                    f"iocl:controller:heartbeat:{controller_id.strip().casefold()}"
+                )
+            if value == "ALIVE":
+                return "ONLINE"
+            return "OFFLINE" if value is None else "UNKNOWN"
+        except Exception:
+            logger.exception(
+                "Controller heartbeat read failed | Controller: %s", controller_id
+            )
+            return "UNKNOWN"
 
 
 class MotorOffView(APIView):
@@ -2025,18 +1872,10 @@ class MotorOffView(APIView):
         import uuid
         from django.core.cache import cache
 
-        # ==================================================
-        # 1. GET EQUIPMENT
-        # ==================================================
-
         equipment = get_object_or_404(
             Equipment.objects.select_related("equipment_type"),
             id=equipment_id,
         )
-
-        # ==================================================
-        # 2. VALIDATE EQUIPMENT TYPE
-        # ==================================================
 
         if not equipment.equipment_type:
 
@@ -2060,10 +1899,6 @@ class MotorOffView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        # ==================================================
-        # 3. VALIDATE REQUEST
-        # ==================================================
-
         serializer = EquipmentOnOffSerializer(data=request.data)
 
         serializer.is_valid(raise_exception=True)
@@ -2085,10 +1920,6 @@ class MotorOffView(APIView):
             id=stage_id,
         )
 
-        # ==================================================
-        # 4. VALIDATE ASSET AND CONTROLLER
-        # ==================================================
-
         asset_id = str(equipment.code or "").strip()
 
         controller_id = str(stage.controller_id or "").strip()
@@ -2109,10 +1940,6 @@ class MotorOffView(APIView):
 
         command_topic = f"aquapod/test/{controller_id}/asset/set"
 
-        # ==================================================
-        # 5. GET EQUIPMENT CONFIGURATION
-        # ==================================================
-
         config = StageEquipmentConfig.objects.filter(
             equipment=equipment,
             stage=stage,
@@ -2130,22 +1957,6 @@ class MotorOffView(APIView):
                 },
                 status=status.HTTP_400_BAD_REQUEST,
             )
-
-        # IMPORTANT:
-        #
-        # Do not reject OFF because:
-        #
-        # - Database current_state is already OFF.
-        # - Equipment status is INACTIVE.
-        # - Equipment status is FAULT.
-        # - Equipment status is MAINTENANCE.
-        # - An ON command is pending.
-        #
-        # A stop request must remain available.
-
-        # ==================================================
-        # 6. PREPARE CACHE KEYS
-        # ==================================================
 
         pending_on_key = f"mqtt_pending:" f"{controller_code}:{asset_code}"
 
@@ -2165,18 +1976,10 @@ class MotorOffView(APIView):
 
         subscriber_count = None
 
-        # ==================================================
-        # 7. PREPARE OFF PAYLOAD
-        # ==================================================
-
         off_payload = {
             "asset_id": asset_id,
             "command": "OFF",
         }
-
-        # ==================================================
-        # 8. REGISTER AND PUBLISH OFF COMMAND
-        # ==================================================
 
         try:
 
@@ -2185,10 +1988,6 @@ class MotorOffView(APIView):
                 config = StageEquipmentConfig.objects.select_for_update().get(
                     id=config.id
                 )
-
-                # ==========================================
-                # GET EXISTING MANUAL EXECUTION
-                # ==========================================
 
                 open_log = (
                     EquipmentManualExecution.objects.select_for_update()
@@ -2201,6 +2000,43 @@ class MotorOffView(APIView):
                     .order_by("-started_at", "-id")
                     .first()
                 )
+
+                controller_status = self._get_controller_availability(
+                    controller_id=controller_id,
+                )
+
+                if controller_status == "OFFLINE":
+                    logger.warning(
+                        "OFF NOT DISPATCHED | Controller offline | Asset: %s",
+                        asset_id,
+                    )
+                    return Response(
+                        {
+                            "success": False,
+                            "detail": (
+                                "Equipment is unavailable. Please check the "
+                                "power supply and network connection. "
+                                "OFF was not sent. Verify the physical state "
+                                "and use the local stop if required."
+                            ),
+                            "data": {
+                                "request_id": request_id,
+                                "config_id": config.id,
+                                "log_id": open_log.id if open_log else None,
+                                "equipment_id": equipment.id,
+                                "equipment_code": asset_id,
+                                "action": "OFF",
+                                "controller_status": "OFFLINE",
+                                "error_code": "CONTROLLER_UNAVAILABLE",
+                                "command_status": "NOT_DISPATCHED",
+                                "off_command_sent": False,
+                                "pending_command_created": False,
+                                "power_loss_confirmed": False,
+                                "physical_state_confirmed": False,
+                            },
+                        },
+                        status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    )
 
                 pending_data = {
                     "request_id": request_id,
@@ -2219,10 +2055,6 @@ class MotorOffView(APIView):
                     "ack_received_at": None,
                 }
 
-                # ==========================================
-                # REGISTER PENDING OFF COMMAND
-                # ==========================================
-
                 try:
 
                     cache.delete(off_ack_key)
@@ -2232,10 +2064,6 @@ class MotorOffView(APIView):
                         pending_data,
                         timeout=120,
                     )
-
-                    # ======================================
-                    # MARK EXISTING ON REQUEST SUPERSEDED
-                    # ======================================
 
                     pending_on = cache.get(pending_on_key)
 
@@ -2264,10 +2092,6 @@ class MotorOffView(APIView):
                             request_id,
                         )
 
-                    # ======================================
-                    # RECORD OFF DISPATCH TIME
-                    # ======================================
-
                     off_sent_at = timezone.now()
 
                     pending_data.update(
@@ -2293,13 +2117,6 @@ class MotorOffView(APIView):
                         asset_id,
                         request_id,
                     )
-
-                    # Cache failure must not prevent
-                    # attempting a motor stop.
-
-                # ==========================================
-                # PUBLISH OFF COMMAND
-                # ==========================================
 
                 if off_sent_at is None:
 
@@ -2335,10 +2152,6 @@ class MotorOffView(APIView):
                 },
                 status=status.HTTP_503_SERVICE_UNAVAILABLE,
             )
-
-        # ==================================================
-        # 9. CHECK MQTT WORKER AVAILABILITY
-        # ==================================================
 
         if not subscriber_count:
 
@@ -2383,10 +2196,6 @@ class MotorOffView(APIView):
             request_id,
         )
 
-        # ==================================================
-        # 10. WAIT FOR OFF ACK
-        # ==================================================
-
         off_ack = None
 
         if cache_available:
@@ -2397,12 +2206,8 @@ class MotorOffView(APIView):
                 asset_id=asset_id,
                 stage_id=stage.id,
                 sent_at=off_sent_at,
-                timeout_seconds=5,
+                timeout_seconds=2,
             )
-
-        # ==================================================
-        # 11. HANDLE ACK TIMEOUT
-        # ==================================================
 
         if not off_ack:
 
@@ -2425,14 +2230,30 @@ class MotorOffView(APIView):
                 request_id,
             )
 
+            controller_status = self._get_controller_availability(
+                controller_id=controller_id,
+            )
+
+            if controller_status == "OFFLINE":
+                detail = (
+                    "Equipment is currently unavailable due to a possible "
+                    "power or network interruption."
+                )
+                error_code = "CONTROLLER_UNAVAILABLE"
+                response_status = status.HTTP_503_SERVICE_UNAVAILABLE
+            else:
+                detail = (
+                    "Equipment is not responding. Please check the power "
+                    "supply and network connection. OFF delivery is uncertain; "
+                    "verify the physical equipment state."
+                )
+                error_code = "OFF_ACK_TIMEOUT"
+                response_status = status.HTTP_504_GATEWAY_TIMEOUT
+
             return Response(
                 {
                     "success": False,
-                    "detail": (
-                        "OFF command was queued, but the "
-                        "controller acknowledgement "
-                        "could not be verified."
-                    ),
+                    "detail": detail,
                     "data": {
                         "request_id": request_id,
                         "config_id": config.id,
@@ -2440,17 +2261,16 @@ class MotorOffView(APIView):
                         "equipment_id": equipment.id,
                         "equipment_code": asset_id,
                         "action": "OFF",
+                        "controller_status": controller_status,
+                        "error_code": error_code,
+                        "power_loss_confirmed": False,
                         "command_status": "UNKNOWN",
                         "off_command_acknowledged": False,
                         "physical_state_confirmed": False,
                     },
                 },
-                status=status.HTTP_504_GATEWAY_TIMEOUT,
+                status=response_status,
             )
-
-        # ==================================================
-        # 12. HANDLE REJECTED OFF ACK
-        # ==================================================
 
         if not off_ack.get("accepted"):
 
@@ -2496,10 +2316,6 @@ class MotorOffView(APIView):
                 status=status.HTTP_409_CONFLICT,
             )
 
-        # ==================================================
-        # 13. RECORD ACCEPTED OFF ACK
-        # ==================================================
-
         tracking_updated = self._update_pending_off(
             pending_off_key=pending_off_key,
             request_id=request_id,
@@ -2516,10 +2332,6 @@ class MotorOffView(APIView):
             },
         )
 
-        # ==================================================
-        # 14. REFRESH DATABASE RECORDS
-        # ==================================================
-
         config.refresh_from_db()
 
         if open_log:
@@ -2535,21 +2347,6 @@ class MotorOffView(APIView):
             off_ack.get("status"),
             request_id,
         )
-
-        # ==================================================
-        # 15. RETURN ACKNOWLEDGED RESPONSE
-        # ==================================================
-        #
-        # The STATUS handler is responsible for:
-        #
-        # StageEquipmentConfig.current_state
-        # StageEquipmentConfig.end_time
-        # EquipmentManualExecution.ended_at
-        # EquipmentManualExecution.duration_seconds
-        #
-        # ACK acceptance is not physical confirmation.
-        #
-        # ==================================================
 
         return Response(
             {
@@ -2573,7 +2370,7 @@ class MotorOffView(APIView):
                     "tracking_updated": tracking_updated,
                     "off_ack_status": off_ack.get("status"),
                     "ack_reason": off_ack.get("reason"),
-                    "controller_timestamp": off_ack.get("timestamp"),
+                    "controller_timestamp": off_ack.get("controller_timestamp"),
                     "ack_received_at": off_ack.get("received_at"),
                     "current_state": config.current_state,
                     "status": config.status,
@@ -2592,10 +2389,6 @@ class MotorOffView(APIView):
             status=status.HTTP_202_ACCEPTED,
         )
 
-    # ======================================================
-    # WAIT FOR OFF ACK
-    # ======================================================
-
     def _wait_for_off_ack(
         self,
         cache_key,
@@ -2603,7 +2396,7 @@ class MotorOffView(APIView):
         asset_id,
         stage_id,
         sent_at,
-        timeout_seconds=5,
+        timeout_seconds=2,
     ):
 
         import time
@@ -2653,10 +2446,6 @@ class MotorOffView(APIView):
 
                     ack_received_at = None
 
-                # ==========================================
-                # VALIDATE ACK USING SERVER RECEIPT TIME
-                # ==========================================
-
                 if (
                     ack_controller == controller_id.casefold()
                     and ack_asset == asset_id.casefold()
@@ -2679,7 +2468,7 @@ class MotorOffView(APIView):
 
                     return ack_data
 
-            time.sleep(0.1)
+            time.sleep(0.05)
 
         logger.warning(
             "OFF ACK TIMEOUT | " "Controller: %s | Asset: %s",
@@ -2688,10 +2477,6 @@ class MotorOffView(APIView):
         )
 
         return None
-
-    # ======================================================
-    # UPDATE ONLY THE MATCHING PENDING OFF REQUEST
-    # ======================================================
 
     def _update_pending_off(
         self,
@@ -2719,11 +2504,6 @@ class MotorOffView(APIView):
 
                 pending = cache.get(pending_off_key)
 
-                # Do not recreate a pending command that
-                # the STATUS handler already finalized.
-                #
-                # Do not overwrite a newer OFF request.
-
                 if (
                     not isinstance(pending, dict)
                     or pending.get("request_id") != request_id
@@ -2749,6 +2529,38 @@ class MotorOffView(APIView):
             )
 
         return False
+
+    def _get_controller_availability(self, controller_id):
+        from django.conf import settings
+        import redis
+
+        heartbeat_key = f"iocl:controller:heartbeat:{controller_id.strip().casefold()}"
+        client = None
+        try:
+            client = redis.Redis.from_url(
+                settings.REDIS_URL,
+                decode_responses=True,
+                socket_connect_timeout=1,
+                socket_timeout=1,
+            )
+            heartbeat = client.get(heartbeat_key)
+            if heartbeat is None:
+                return "OFFLINE"
+            if heartbeat == "ALIVE":
+                return "ONLINE"
+            return "UNKNOWN"
+        except Exception:
+            logger.exception(
+                "Controller heartbeat lookup failed | Controller: %s",
+                controller_id,
+            )
+            return "UNKNOWN"
+        finally:
+            if client is not None:
+                try:
+                    client.close()
+                except Exception:
+                    logger.warning("Failed to close heartbeat Redis client")
 
 
 # ==========================================================

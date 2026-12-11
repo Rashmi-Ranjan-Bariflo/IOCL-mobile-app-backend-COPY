@@ -12,7 +12,7 @@ WAST_WATER_STATUS = "aquapod/test/+/status"
 WAST_WATER_ALERT = "aquapod/test/+/alert"
 WAST_WATER_POWER = "aquapod/test/Controller001/power"
 WAST_WATER_HEARTBEAT = "aquapod/test/+/heartbeat"
-WAST_WATER_COMPLETION = "aquapod/test/+/completion/"
+WAST_WATER_COMPLETION = "aquapod/test/+/completion"
 
 
 # ============================================================
@@ -31,7 +31,7 @@ MQTT_VALVE_STATUS_TOPIC = "aquapod/test/Controller001/status"
 MQTT_PUMP_SET_TOPIC = "aquapod/test/Pump_Device001/pump/set"
 MQTT_PUMP_ACK_TOPIC = "aquapod/test/Controller001/ack"
 MQTT_PUMP_STATUS_TOPIC = "aquapod/test/Controller001/status"
-MQTT_PUMP_COMPLETION_ACK_TOPIC = "aquapod/test/Controller001/completion/ack"
+MQTT_PUMP_COMPLETION_ACK_TOPIC = "aquapod/test/Controller001/completion"
 
 
 # ============================================================
@@ -63,7 +63,7 @@ MQTT_COMMAND_TOPIC = MQTT_ASSET_SET_TOPIC
 
 MQTT_SUBSCRIPTION_TOPICS = [
     WAST_WATER_ACK,              # aquapod/test/+/ack
-    # WAST_WATER_STATUS,           # aquapod/test/+/status
+    WAST_WATER_STATUS,           # aquapod/test/+/status
     WAST_WATER_COMPLETION,   # aquapod/test/+/completion/ack
     WAST_WATER_HEARTBEAT,        # aquapod/test/+/heartbeat
     # WAST_WATER_ALERT,

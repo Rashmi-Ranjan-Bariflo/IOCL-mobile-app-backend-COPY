@@ -6,7 +6,6 @@ from equipment.models import EquipmentManualExecution
 from .client import MQTTClient
 from .publisher import MQTTPublisher
 from .subscriber import MQTTSubscriber
-from .topics import MQTT_SUBSCRIPTION_TOPICS
 from django.utils import timezone
 from django.db import transaction
 from .topics import (
@@ -19,14 +18,11 @@ from treatment_process.models import (
     StageBatchEventLog,
     StageBatchEquipmentExecution,
     StageEquipmentConfig,
-    StageEquipmentConfig,
 )
 from mqtt.redis_bus import redis_bus
-from treatment_process.models import TreatmentStage
 import redis
 from datetime import datetime
 
-# Import Alert models (adjust the path according to your project structure)
 from alerts.models import AlertType, Alert
 
 logger = logging.getLogger(__name__)
@@ -63,10 +59,6 @@ def measure_execution(func):
 
 
 class MQTTService:
-    """
-    Main service that connects to MQTT broker, subscribes to topics,
-    and processes incoming messages from controllers (ACK, STATUS, POWER, etc.)
-    """
 
     def __init__(self):
         self.client = MQTTClient()
@@ -94,6 +86,7 @@ class MQTTService:
         # Make sure we subscribe to all required topics
         subscribed_topics = set(MQTT_SUBSCRIPTION_TOPICS)
         subscribed_topics.add(DEVICE_STATUS)
+        subscribed_topics.add("aquapod/test/+/completion")
 
         for topic in subscribed_topics:
             self.subscriber.subscribe(topic, qos=1)
@@ -119,18 +112,18 @@ class MQTTService:
 
         from django.core.cache import cache
 
-        # ==================================================
-        # 1. CAPTURE SERVER ACK RECEIPT TIME
-        # ==================================================
+        topic_parts = str(topic or "").strip("/").split("/")
+
+        if len(topic_parts) >= 4 and topic_parts[3] == "completion":
+            return self.handle_completion_message(
+                topic,
+                payload,
+                controller_id,
+            )
 
         received_at = timezone.now()
 
-        # ==================================================
-        # 2. PARSE ACK PAYLOAD
-        # ==================================================
-
         try:
-
             data = json.loads(payload) if isinstance(payload, (str, bytes)) else payload
 
         except (
@@ -138,26 +131,18 @@ class MQTTService:
             TypeError,
             UnicodeDecodeError,
         ):
-
             logger.exception(
                 "Invalid ACK JSON received from %s",
                 controller_id,
             )
-
             return
 
         if not isinstance(data, dict):
-
             logger.warning(
-                "ACK payload must be a JSON object | " "Controller: %s",
+                "ACK payload must be a JSON object | Controller: %s",
                 controller_id,
             )
-
             return
-
-        # ==================================================
-        # 3. VALIDATE CONTROLLER ID
-        # ==================================================
 
         payload_controller = str(data.get("controller_id") or "").strip()
 
@@ -168,18 +153,12 @@ class MQTTService:
             or not controller_code
             or payload_controller.casefold() != controller_code
         ):
-
             logger.warning(
-                "ACK controller ID mismatch | " "Expected: %s | Received: %s",
+                "ACK controller ID mismatch | Expected: %s | Received: %s",
                 controller_id,
                 payload_controller,
             )
-
             return
-
-        # ==================================================
-        # 4. EXTRACT ACK DETAILS
-        # ==================================================
 
         event = str(data.get("event") or "").strip().upper()
 
@@ -211,20 +190,11 @@ class MQTTService:
 
         ack_accepted = ack_status in accepted_statuses
 
-        # ==================================================
-        # 5. SUPPORT LEGACY ENABLE ACK
-        # ==================================================
-
         if not command and event in {
             "ENABLE",
             "ENABLE_ACK",
         }:
-
             command = "ENABLE"
-
-        # ==================================================
-        # 6. IDENTIFY ASSET ACK
-        # ==================================================
 
         is_asset_ack = bool(
             asset_id
@@ -236,10 +206,6 @@ class MQTTService:
             }
         )
 
-        # ==================================================
-        # 7. PROCESS CONTROLLER TIMESTAMP
-        # ==================================================
-
         controller_datetime = None
 
         clock_difference_seconds = None
@@ -247,7 +213,6 @@ class MQTTService:
         if device_timestamp is not None:
 
             try:
-
                 controller_datetime = datetime.fromtimestamp(
                     float(device_timestamp),
                     tz=timezone.get_current_timezone(),
@@ -263,7 +228,6 @@ class MQTTService:
                 OverflowError,
                 OSError,
             ):
-
                 logger.warning(
                     "Invalid ACK controller timestamp | "
                     "Controller: %s | Timestamp: %s",
@@ -271,11 +235,7 @@ class MQTTService:
                     device_timestamp,
                 )
 
-        # Controller clock mismatch is recorded for diagnosis.
-        # It is not used as the server ACK receipt timestamp.
-
         if clock_difference_seconds is not None and abs(clock_difference_seconds) > 30:
-
             logger.warning(
                 "CONTROLLER CLOCK MISMATCH | "
                 "Controller: %s | "
@@ -288,34 +248,20 @@ class MQTTService:
                 clock_difference_seconds,
             )
 
-        # ==================================================
-        # 8. FIND TREATMENT STAGE
-        # ==================================================
-
         stage = TreatmentStage.objects.filter(
             controller_id__iexact=controller_id,
         ).first()
 
         if not stage:
-
             logger.warning(
                 "No treatment stage found | Controller: %s",
                 controller_id,
             )
-
             return
-
-        # ==================================================
-        # 9. PREPARE RAW PAYLOAD
-        # ==================================================
 
         raw_payload = (
             payload if isinstance(payload, str) else json.dumps(data, default=str)
         )
-
-        # ==================================================
-        # 10. STORE ACK AND PROCESS BATCH
-        # ==================================================
 
         try:
 
@@ -323,11 +269,10 @@ class MQTTService:
 
                 batch = None
 
-                # Asset commands must not modify
-                # automatic batch acknowledgement state.
-
-                if not is_asset_ack:
-
+                if not is_asset_ack and event in {
+                    "COMMAND_RECEIVED",
+                    "COMMAND_REJECTED",
+                }:
                     batch = (
                         StageBatch.objects.select_for_update()
                         .filter(
@@ -337,10 +282,6 @@ class MQTTService:
                         .order_by("-created_at")
                         .first()
                     )
-
-                # ==========================================
-                # 11. STORE ACK EVENT LOG
-                # ==========================================
 
                 event_log = StageBatchEventLog.objects.create(
                     stage_batch=batch,
@@ -357,10 +298,6 @@ class MQTTService:
                     parsed_payload=data,
                 )
 
-                # ==========================================
-                # 12. HANDLE ASSET ACK
-                # ==========================================
-
                 if is_asset_ack:
 
                     ack_data = {
@@ -370,37 +307,24 @@ class MQTTService:
                         "command": command,
                         "status": ack_status,
                         "reason": reason,
-                        # Canonical ACK timestamp: Django server receipt time.
                         "timestamp": received_at.timestamp(),
-                        # Original controller timestamp.
                         "controller_timestamp": device_timestamp,
                         "controller_datetime": (
                             controller_datetime.isoformat()
                             if controller_datetime
                             else None
                         ),
-                        # Django server receipt timestamp.
                         "received_at": received_at.isoformat(),
                         "received_timestamp": (received_at.timestamp()),
                         "clock_difference_seconds": (clock_difference_seconds),
                         "accepted": ack_accepted,
                         "event_log_id": event_log.id,
-                        # ACK acceptance alone does not
-                        # confirm physical equipment state.
                         "physical_state_confirmed": False,
                     }
-
-                    # ======================================
-                    # 13. PREPARE CACHE KEY
-                    # ======================================
 
                     cache_key = (
                         f"mqtt_ack:" f"{controller_code}:" f"{command}:" f"{asset_code}"
                     )
-
-                    # ======================================
-                    # 14. CACHE ACK AFTER DATABASE COMMIT
-                    # ======================================
 
                     def cache_asset_ack():
 
@@ -412,11 +336,7 @@ class MQTTService:
                                 timeout=30,
                             )
 
-                            # Preserve compatibility with
-                            # existing ENABLE ACK polling.
-
                             if command == "ENABLE" and ack_accepted:
-
                                 legacy_key = f"mqtt_ack:ENABLE:" f"{asset_code}"
 
                                 cache.set(
@@ -424,10 +344,6 @@ class MQTTService:
                                     ack_status,
                                     timeout=15,
                                 )
-
-                            # ==============================
-                            # ACCEPTED ACK
-                            # ==============================
 
                             if ack_accepted:
 
@@ -446,10 +362,6 @@ class MQTTService:
                                     received_at,
                                 )
 
-                            # ==============================
-                            # REJECTED ACK
-                            # ==============================
-
                             else:
 
                                 logger.warning(
@@ -466,10 +378,6 @@ class MQTTService:
                                     reason,
                                     received_at,
                                 )
-
-                            # ==============================
-                            # PRINT COMPLETE ACK DETAILS
-                            # ==============================
 
                             print(
                                 "\n====================================",
@@ -516,10 +424,6 @@ class MQTTService:
 
                     return
 
-                # ==========================================
-                # 15. HANDLE ACK WITHOUT ACTIVE BATCH
-                # ==========================================
-
                 if not batch:
 
                     logger.info(
@@ -531,10 +435,6 @@ class MQTTService:
                     )
 
                     return
-
-                # ==========================================
-                # 16. BATCH COMMAND RECEIVED
-                # ==========================================
 
                 if event == "COMMAND_RECEIVED" and batch.status == "SENT":
 
@@ -552,10 +452,6 @@ class MQTTService:
                         batch.batch_number,
                     )
 
-                # ==========================================
-                # 17. BATCH COMMAND REJECTED
-                # ==========================================
-
                 elif event == "COMMAND_REJECTED" and batch.status == "SENT":
 
                     batch.status = "REJECTED"
@@ -572,10 +468,6 @@ class MQTTService:
                         batch.batch_number,
                         reason,
                     )
-
-                # ==========================================
-                # 18. FINAL ACK LOG
-                # ==========================================
 
                 logger.info(
                     "ACK STORED | "
@@ -601,6 +493,392 @@ class MQTTService:
                 controller_id,
                 asset_id,
                 command,
+            )
+
+    @measure_execution
+    def handle_completion_message(self, topic, payload, controller_id):
+
+        import json
+        from django.core.cache import cache
+        from django.utils.dateparse import parse_datetime
+
+        from django.db import transaction
+        from django.utils import timezone
+
+        from equipment.models import EquipmentManualExecution
+
+        from treatment_process.models import (
+            TreatmentStage,
+            StageEquipmentConfig,
+            StageBatch,
+            StageBatchEquipmentExecution,
+            StageBatchEventLog,
+        )
+
+        received_at = timezone.now()
+
+        try:
+            data = json.loads(payload) if isinstance(payload, (str, bytes)) else payload
+
+        except (ValueError, TypeError, UnicodeDecodeError):
+            logger.exception(
+                "Invalid completion payload | Controller: %s",
+                controller_id,
+            )
+            return
+
+        if not isinstance(data, dict):
+            return
+
+        controller_id = str(controller_id or "").strip()
+
+        payload_controller = str(data.get("controller_id") or "").strip()
+
+        asset_id = str(data.get("asset_id") or "").strip()
+
+        event = str(data.get("event") or "").strip().upper()
+
+        if (
+            not controller_id
+            or not asset_id
+            or payload_controller.casefold() != controller_id.casefold()
+        ):
+            logger.warning(
+                "Invalid completion identity | Controller: %s",
+                controller_id,
+            )
+            return
+
+        completion_timestamp = data.get("completion_timestamp")
+
+        duration = data.get("total_running_sec")
+
+        duration_valid = (
+            data.get("timing_valid") is True
+            and type(duration) is int
+            and 0 <= duration <= 2147483647
+        )
+
+        try:
+
+            with transaction.atomic():
+
+                stage = TreatmentStage.objects.filter(
+                    controller_id__iexact=controller_id
+                ).first()
+
+                if not stage:
+                    logger.warning(
+                        "Completion stage not found | Controller: %s",
+                        controller_id,
+                    )
+                    return
+
+                config = (
+                    StageEquipmentConfig.objects.select_for_update()
+                    .filter(
+                        stage=stage,
+                        equipment__code__iexact=asset_id,
+                    )
+                    .first()
+                )
+
+                if not config:
+                    logger.warning(
+                        "Completion configuration not found | Asset: %s",
+                        asset_id,
+                    )
+                    return
+
+                equipment = config.equipment
+
+                duplicate = StageBatchEventLog.objects.filter(
+                    stage=stage,
+                    controller_id__iexact=controller_id,
+                    device_id__iexact=asset_id,
+                    message_type="COMPLETION",
+                    event=event,
+                    parsed_payload=data,
+                    reason__in=[
+                        "EXECUTION_CLOSED_DURATION_VERIFIED",
+                        "EXECUTION_CLOSED_DURATION_UNVERIFIED",
+                    ],
+                ).exists()
+
+                if duplicate:
+                    logger.info(
+                        "Duplicate completion ignored | Asset: %s",
+                        asset_id,
+                    )
+                    return
+
+                event_log = StageBatchEventLog.objects.create(
+                    stage=stage,
+                    equipment=equipment,
+                    controller_id=controller_id,
+                    device_id=asset_id,
+                    topic=topic,
+                    message_type="COMPLETION",
+                    event=event,
+                    reason="RECONCILIATION_REQUIRED",
+                    raw_payload=(
+                        payload.decode("utf-8")
+                        if isinstance(payload, bytes)
+                        else payload if isinstance(payload, str) else json.dumps(data)
+                    ),
+                    parsed_payload=data,
+                )
+
+                logger.info(
+                    "COMPLETION STORED | Asset: %s | "
+                    "Event: %s | Duration: %s | Event ID: %s",
+                    asset_id,
+                    event,
+                    duration,
+                    event_log.id,
+                )
+
+                if event not in {
+                    "PROCESS_ABORTED",
+                    "PROCESS_COMPLETED",
+                }:
+                    return
+
+                manual_execution_id = data.get("manual_execution_id")
+
+                batch_execution_id = data.get("batch_execution_id")
+
+                controller_code = controller_id.casefold()
+                asset_code = asset_id.casefold()
+                on_key = f"mqtt_pending:{controller_code}:{asset_code}"
+                off_key = f"{on_key}:OFF"
+                state_key = f"mqtt_state_timestamp:{controller_code}:{asset_code}"
+                pending_on = cache.get(on_key)
+                pending_off = cache.get(off_key)
+                last_state = cache.get(state_key)
+
+                def matches(record, command):
+                    return (
+                        isinstance(record, dict)
+                        and record.get("request_id")
+                        and record.get("command") == command
+                        and record.get("config_id") == config.id
+                        and record.get("stage_id") == stage.id
+                        and record.get("equipment_id") == equipment.id
+                        and str(record.get("controller_id", "")).casefold()
+                        == controller_code
+                        and str(record.get("asset_id", "")).casefold() == asset_code
+                    )
+
+                def sent_at(record, field):
+                    try:
+                        value = parse_datetime(record.get(field) or "")
+                        return value if value and timezone.is_aware(value) else None
+                    except (ValueError, TypeError):
+                        return None
+
+                # Require independent physical OFF feedback before releasing a restart.
+                try:
+                    completed_ts = float(completion_timestamp)
+                    state_ts = float(last_state["timestamp"])
+                    now_ts = received_at.timestamp()
+                    physical_off = (
+                        last_state.get("state") == "OFF"
+                        and completed_ts <= state_ts <= now_ts + 5
+                        and -5 <= now_ts - completed_ts <= 30
+                        and -5 <= now_ts - state_ts <= 30
+                    )
+                except (ValueError, TypeError, KeyError, OverflowError):
+                    physical_off = False
+
+                off_sent = (
+                    sent_at(pending_off, "off_sent_at")
+                    if matches(pending_off, "OFF")
+                    else None
+                )
+                linked_off = bool(
+                    physical_off
+                    and off_sent
+                    and off_sent.timestamp() <= completed_ts
+                    and pending_off.get("log_id")
+                    and pending_off.get("phase")
+                    in {"OFF_SENT", "OFF_ACKNOWLEDGED", "OFF_ACK_TIMEOUT"}
+                    and (
+                        not pending_on
+                        or (
+                            matches(pending_on, "ON")
+                            and pending_on.get("superseded_by_off") is True
+                            and pending_on.get("superseded_by_request_id")
+                            == pending_off.get("request_id")
+                        )
+                    )
+                )
+                if not manual_execution_id and not batch_execution_id and linked_off:
+                    manual_execution_id = pending_off["log_id"]
+
+                if bool(manual_execution_id) == bool(batch_execution_id):
+                    logger.warning(
+                        "Completion requires execution correlation | Asset: %s | Event ID: %s",
+                        asset_id,
+                        event_log.id,
+                    )
+                    return
+
+                manual_execution = None
+                batch_execution = None
+
+                if manual_execution_id:
+
+                    manual_execution = (
+                        EquipmentManualExecution.objects.select_for_update()
+                        .filter(
+                            id=manual_execution_id,
+                            equipment=equipment,
+                            stage=stage,
+                            action="ON",
+                        )
+                        .first()
+                    )
+
+                    if not manual_execution:
+                        return
+
+                if batch_execution_id:
+
+                    batch_execution = (
+                        StageBatchEquipmentExecution.objects.select_for_update()
+                        .filter(
+                            id=batch_execution_id,
+                            equipment=equipment,
+                            stage_batch__stage=stage,
+                            status="RUNNING",
+                            completed_at__isnull=True,
+                        )
+                        .first()
+                    )
+
+                    if not batch_execution:
+                        return
+
+                if manual_execution:
+
+                    if manual_execution.started_at > received_at:
+                        return
+                    if manual_execution.ended_at is None:
+                        manual_execution.ended_at = received_at
+
+                    manual_execution.duration_seconds = (
+                        duration if duration_valid else None
+                    )
+
+                    manual_execution.save(
+                        update_fields=[
+                            "ended_at",
+                            "duration_seconds",
+                        ]
+                    )
+
+                if batch_execution:
+
+                    batch_execution.completed_at = received_at
+
+                    batch_execution.end_event = event
+
+                    batch_execution.status = (
+                        "STOPPED" if event == "PROCESS_ABORTED" else "COMPLETED"
+                    )
+
+                    batch_execution.remarks = (
+                        "Controller completion received."
+                        if duration_valid
+                        else "Controller duration is unverified."
+                    )
+
+                    update_fields = [
+                        "completed_at",
+                        "end_event",
+                        "status",
+                        "remarks",
+                        "updated_at",
+                    ]
+
+                    if duration_valid:
+                        batch_execution.duration_seconds = duration
+                        update_fields.append("duration_seconds")
+
+                    batch_execution.save(update_fields=update_fields)
+
+                    event_log.stage_batch_id = batch_execution.stage_batch_id
+
+                if (
+                    physical_off
+                    and linked_off
+                    and manual_execution
+                    and pending_off.get("log_id") == manual_execution.id
+                ):
+                    newer = EquipmentManualExecution.objects.filter(
+                        stage=stage,
+                        equipment=equipment,
+                        action="ON",
+                        started_at__gt=manual_execution.started_at,
+                    ).exists()
+                    active_batch = StageBatch.objects.filter(
+                        stage=stage, status__in=["SENT", "PENDING", "RUNNING"]
+                    ).exists()
+                    if not newer and not active_batch:
+                        config.current_state = "OFF"
+                        config.end_time = timezone.localtime(received_at).time()
+                        config.save(
+                            update_fields=["current_state", "end_time", "updated_at"]
+                        )
+                        records = [(off_key, pending_off["request_id"])]
+                        if pending_on:
+                            records.append((on_key, pending_on["request_id"]))
+
+                        def finalize_completion():
+                            with transaction.atomic():
+                                StageEquipmentConfig.objects.select_for_update().get(
+                                    pk=config.pk
+                                )
+                                for key, request_id in records:
+                                    current = cache.get(key)
+                                    if (
+                                        isinstance(current, dict)
+                                        and current.get("request_id") == request_id
+                                    ):
+                                        cache.delete(key)
+
+                        transaction.on_commit(finalize_completion)
+
+                event_log.reason = (
+                    "EXECUTION_CLOSED_DURATION_VERIFIED"
+                    if duration_valid
+                    else "EXECUTION_CLOSED_DURATION_UNVERIFIED"
+                )
+
+                event_log.save(
+                    update_fields=[
+                        "stage_batch",
+                        "reason",
+                    ]
+                )
+
+                logger.info(
+                    "COMPLETION EXECUTION CLOSED | "
+                    "Controller: %s | Asset: %s | "
+                    "Duration: %s | Timestamp: %s",
+                    controller_id,
+                    asset_id,
+                    duration if duration_valid else "UNVERIFIED",
+                    completion_timestamp,
+                )
+
+        except Exception:
+
+            logger.exception(
+                "Completion processing failed | " "Controller: %s | Asset: %s",
+                controller_id,
+                asset_id,
             )
 
     # ------------------------------------------------------------------
@@ -1834,8 +2112,6 @@ class MQTTService:
                                 config_id,
                             )
 
-                    transaction.on_commit(finalize_pending)
-
                     # =========================================
                     # 20. STORE LAST PROCESSED STATUS
                     # =========================================
@@ -1865,6 +2141,7 @@ class MQTTService:
                             )
 
                     transaction.on_commit(store_state_timestamp)
+                    transaction.on_commit(finalize_pending)
 
                 # =============================================
                 # 21. UPDATE OVERALL BATCH STATUS
@@ -2464,7 +2741,7 @@ class MQTTService:
                 flush=True,
             )
 
-            self.handle_ack_message(
+            self.handle_completion_message(
                 topic=topic,
                 payload=payload,
                 controller_id=controller_id,

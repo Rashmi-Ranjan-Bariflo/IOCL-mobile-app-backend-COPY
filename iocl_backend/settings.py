@@ -226,7 +226,7 @@ CACHES = {
     "default": {
         "BACKEND": "django.core.cache.backends.redis.RedisCache",
         "LOCATION": REDIS_URL,
-        "TIMEOUT": 300,
+        "TIMEOUT": 2,
         "OPTIONS": {
             "socket_connect_timeout": 5,
             "socket_timeout": 5,
