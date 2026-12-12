@@ -1651,28 +1651,52 @@ class MotorOnView(APIView):
                 status=status.HTTP_409_CONFLICT,
             )
 
+        execution, config = self._wait_for_physical_start(
+            config=config,
+            equipment_id=equipment.id,
+            stage_id=stage.id,
+            user_id=request.user.id,
+            request_id=request_id,
+            pending_key=pending_key,
+            pending_off_key=pending_off_key,
+            on_sent_at=on_sent_at,
+            timeout_seconds=3,
+        )
+
+        physical_state_confirmed = execution is not None
+
         return Response(
             {
                 "success": True,
-                "message": ("Motor ON command acknowledged " "by the controller."),
+                "message": ("Motor ON command acknowledged by the controller."),
                 "data": {
                     "request_id": request_id,
                     "config_id": config.id,
-                    "log_id": None,
+                    "log_id": execution.id if execution else None,
                     "equipment": {
                         "id": equipment.id,
                         "name": equipment.name,
                         "code": equipment.code,
-                        "equipment_type": (equipment.equipment_type.name),
+                        "equipment_type": equipment.equipment_type.name,
                     },
                     "action": "ON",
                     "current_state": config.current_state,
                     "status": config.status,
+                    "start_time": (
+                        config.start_time.isoformat()
+                        if physical_state_confirmed and config.start_time
+                        else None
+                    ),
+                    "started_at": (
+                        timezone.localtime(execution.started_at).isoformat()
+                        if execution
+                        else None
+                    ),
                     "command_status": "ACKNOWLEDGED",
                     "enable_ack_status": enable_ack.get("status"),
                     "on_ack_status": on_ack.get("status"),
                     "on_command_acknowledged": True,
-                    "physical_state_confirmed": False,
+                    "physical_state_confirmed": physical_state_confirmed,
                     "stage": {
                         "id": stage.id,
                         "name": stage.name,
@@ -1688,6 +1712,66 @@ class MotorOnView(APIView):
             },
             status=status.HTTP_202_ACCEPTED,
         )
+
+    def _wait_for_physical_start(
+        self,
+        config,
+        equipment_id,
+        stage_id,
+        user_id,
+        request_id,
+        pending_key,
+        pending_off_key,
+        on_sent_at,
+        timeout_seconds=3,
+    ):
+        import time
+        from django.core.cache import cache
+
+        deadline = time.monotonic() + timeout_seconds
+
+        while True:
+            try:
+                # Short transaction only; never hold a lock while sleeping.
+                with transaction.atomic():
+                    config = StageEquipmentConfig.objects.select_for_update().get(
+                        id=config.id
+                    )
+                    pending = cache.get(pending_key)
+                    if cache.get(pending_off_key) or (
+                        pending is not None
+                        and (
+                            not isinstance(pending, dict)
+                            or pending.get("request_id") != request_id
+                            or pending.get("superseded_by_off")
+                        )
+                    ):
+                        return None, config
+
+                    if config.current_state == "ON" and config.start_time:
+                        executions = list(
+                            EquipmentManualExecution.objects.filter(
+                                equipment_id=equipment_id,
+                                stage_id=stage_id,
+                                performed_by_id=user_id,
+                                action="ON",
+                                started_at__gte=on_sent_at,
+                                ended_at__isnull=True,
+                            ).order_by("-started_at", "-id")[:2]
+                        )
+                        if len(executions) == 1:
+                            return executions[0], config
+            except Exception:
+                logger.exception(
+                    "Physical start confirmation failed | Request ID: %s",
+                    request_id,
+                )
+                return None, config
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None, config
+            time.sleep(min(0.05, remaining))
 
     def _wait_for_ack(
         self,
@@ -2332,11 +2416,12 @@ class MotorOffView(APIView):
             },
         )
 
-        config.refresh_from_db()
-
-        if open_log:
-
-            open_log.refresh_from_db()
+        config, open_log, physical_state_confirmed = self._wait_for_physical_stop(
+            config=config,
+            open_log=open_log,
+            off_sent_at=off_sent_at,
+            timeout_seconds=3,
+        )
 
         logger.info(
             "MOTOR OFF ACK ACCEPTED | "
@@ -2366,7 +2451,7 @@ class MotorOffView(APIView):
                     "command_sent": "OFF",
                     "command_status": "ACKNOWLEDGED",
                     "off_command_acknowledged": True,
-                    "physical_state_confirmed": False,
+                    "physical_state_confirmed": physical_state_confirmed,
                     "tracking_updated": tracking_updated,
                     "off_ack_status": off_ack.get("status"),
                     "ack_reason": off_ack.get("reason"),
@@ -2374,10 +2459,24 @@ class MotorOffView(APIView):
                     "ack_received_at": off_ack.get("received_at"),
                     "current_state": config.current_state,
                     "status": config.status,
-                    "started_at": (open_log.started_at if open_log else None),
-                    "ended_at": (open_log.ended_at if open_log else None),
+                    "start_time": (
+                        timezone.localtime(open_log.started_at).time().isoformat()
+                        if open_log else None
+                    ),
+                    "end_time": (
+                        timezone.localtime(open_log.ended_at).time().isoformat()
+                        if physical_state_confirmed else None
+                    ),
+                    "started_at": (
+                        timezone.localtime(open_log.started_at).isoformat()
+                        if open_log else None
+                    ),
+                    "ended_at": (
+                        timezone.localtime(open_log.ended_at).isoformat()
+                        if physical_state_confirmed else None
+                    ),
                     "duration_seconds": (
-                        open_log.duration_seconds if open_log else None
+                        open_log.duration_seconds if physical_state_confirmed else None
                     ),
                     "stage": {
                         "id": stage.id,
@@ -2388,6 +2487,54 @@ class MotorOffView(APIView):
             },
             status=status.HTTP_202_ACCEPTED,
         )
+
+    def _wait_for_physical_stop(
+        self, config, open_log, off_sent_at, timeout_seconds=3,
+    ):
+        import time
+
+        # Only inspect the execution captured before OFF dispatch.
+        # Do not close records or modify Redis from this polling method.
+        if open_log is None:
+            config.refresh_from_db()
+            return config, None, False
+
+        deadline = time.monotonic() + timeout_seconds
+        log_id = open_log.id
+        while True:
+            # A short transaction gives a consistent configuration/log snapshot.
+            # Release the lock before sleeping so MQTT can update the records.
+            with transaction.atomic():
+                config = StageEquipmentConfig.objects.select_for_update().get(
+                    id=config.id
+                )
+                open_log = EquipmentManualExecution.objects.filter(
+                    id=log_id,
+                    equipment_id=config.equipment_id,
+                    stage_id=config.stage_id,
+                    action="ON",
+                ).first()
+                if open_log is None:
+                    return config, None, False
+                confirmed = (
+                    config.current_state == "OFF"
+                    and open_log.ended_at is not None
+                    and open_log.ended_at >= off_sent_at
+                    and open_log.ended_at >= open_log.started_at
+                    and config.updated_at >= off_sent_at
+                    and not EquipmentManualExecution.objects.filter(
+                        equipment_id=config.equipment_id,
+                        stage_id=config.stage_id,
+                        action="ON",
+                        started_at__gt=open_log.started_at,
+                    ).exists()
+                )
+                if confirmed:
+                    return config, open_log, True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return config, open_log, False
+            time.sleep(min(0.05, remaining))
 
     def _wait_for_off_ack(
         self,
