@@ -18,7 +18,7 @@ from .views import (
     ValveOffView,
     MotorOnView,
     MotorOffView,
-    AssetCategoryCardsAPIView,AssetDetailsListAPIView, AssetOverviewAPIView
+    AssetCategoryCardsAPIView,AssetDetailsListAPIView, AssetOverviewAPIView, MixingMotorOffAPIView, MixingMotorOnAPIView
 )
 
 urlpatterns = [
@@ -39,6 +39,9 @@ urlpatterns = [
     path("pump/<int:equipment_id>/on/", MotorOnView.as_view(),),
     path("pump/<int:equipment_id>/off/", MotorOffView.as_view(),),
 
+    path("motor/on/",MixingMotorOnAPIView.as_view(),name="motor-on"),
+    path("motor/off/",MixingMotorOffAPIView.as_view(),name="motor-off"),
+
     path("stage/<int:stage_id>/sensors/", StageSensorListView.as_view(),),
 
     path("manual-logs/<int:equipment_id>/", EquipmentManualExecutionByEquipmentView.as_view()),
@@ -52,6 +55,7 @@ urlpatterns = [
     path("flow-sensor/<int:equipment_id>/off/",FlowSensorOffView.as_view(),name="flow-sensor-off",),
     path("level-sensor/<int:equipment_id>/on/",LevelSensorOnView.as_view(),name="level-sensor-on",),
     path("level-sensor/<int:equipment_id>/off/",LevelSensorOffView.as_view(),name="level-sensor-off",),
+
 
     # ===================== Web ===========================
     path("assets/category-cards/",AssetCategoryCardsAPIView.as_view(),name="asset-category-cards"),

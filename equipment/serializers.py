@@ -237,3 +237,12 @@ class EquipmentManualExecutionSerializer(
             or getattr(user, "email", None)
             or str(user.pk)
         )
+# ==========================================================
+#                    MOTOR ON SERIALIZER
+# ==========================================================
+
+class MotorOnSerializer(serializers.Serializer):
+    stage_id = serializers.IntegerField()
+    equipment_id = serializers.IntegerField()
+    voltage = serializers.FloatField(min_value=0.1)
+    duration_sec = serializers.IntegerField(min_value=1)

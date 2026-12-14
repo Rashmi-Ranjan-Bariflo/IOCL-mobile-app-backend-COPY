@@ -61,6 +61,7 @@ class Command(BaseCommand):
                 heartbeat_results = redis_bus.client.mget(keys)
 
                 online_ids = []
+                alive_online_ids = []
                 offline_ids = []
 
                 # 4. Compare Redis heartbeat with database status
@@ -69,10 +70,12 @@ class Command(BaseCommand):
                     heartbeat_results,
                 ):
 
-                    if heartbeat_value == "ALIVE":
+                    if heartbeat_value in {"ALIVE", "FAULT"}:
 
                         if stage["controller_status"] != "ONLINE":
                             online_ids.append(stage["id"])
+                            if heartbeat_value == "ALIVE":
+                                alive_online_ids.append(stage["id"])
 
                     else:
 
@@ -88,6 +91,13 @@ class Command(BaseCommand):
                     ).update(
                         controller_status="ONLINE"
                     )
+
+                    if alive_online_ids:
+                        StageEquipmentConfig.objects.filter(
+                            stage_id__in=alive_online_ids,
+                            is_active=True,
+                            status="INACTIVE",
+                        ).update(status="ACTIVE")
 
                     logger.info(
                         "Controllers marked ONLINE: %s",

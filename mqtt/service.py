@@ -20,7 +20,7 @@ from treatment_process.models import (
     StageBatchEquipmentExecution,
     StageEquipmentConfig,
 )
-from mqtt.redis_bus import redis_bus
+from mqtt.redis_bus import redis_bus, publish_mqtt_command
 import redis
 from datetime import datetime
 
@@ -97,7 +97,7 @@ class MQTTService:
 
         # Register each subscription once, before connecting.
         for topic in dict.fromkeys(
-            [*MQTT_SUBSCRIPTION_TOPICS, DEVICE_STATUS, "aquapod/test/+/completion"]
+            [*MQTT_SUBSCRIPTION_TOPICS, "aquapod/test/+/completion"]
         ):
             self.subscriber.subscribe(topic, qos=1)
 
@@ -396,16 +396,204 @@ class MQTTService:
                             cache.set(
                                 cache_key,
                                 ack_data,
-                                timeout=3,
+                                timeout=10,
                             )
 
+# =====================================
+                            # MANUAL MOTOR ENABLE ACK HANDLING
+                            # =====================================
+
+                            if (
+                                command == "ENABLE"
+                                and asset_code.endswith("_motor1")
+                            ):
+                                motor_pending_key = (
+                                    f"manual_motor_pending:{controller_code}:{asset_code}"
+                                )
+
+                                motor_pending = cache.get(motor_pending_key)
+
+                                if motor_pending:
+                                    motor_ack_success = (
+                                        data.get("accepted") is True
+                                        and data.get("enabled") is True
+                                        and str(data.get("motor", "")).upper() == "OFF"
+                                        and str(data.get("controller_id", "")).casefold() == controller_code
+                                        and str(data.get("asset_id", "")).casefold() == asset_code
+                                    )
+
+                                    if not motor_ack_success:
+                                        logger.warning(
+                                            "MANUAL MOTOR ENABLE ACK FAILED | Asset: %s",
+                                            asset_code,
+                                        )
+                                        if motor_pending.get("manual_execution_id"):
+                                            EquipmentManualExecution.objects.filter(
+                                                id=motor_pending["manual_execution_id"],
+                                                ended_at__isnull=True,
+                                            ).update(
+                                                action="OFF",
+                                                ended_at=received_at,
+                                                duration_seconds=0,
+                                            )
+                                        cache.delete(motor_pending_key)
+
+                                    else:
+                                        on_payload = {
+                                            "asset_id": motor_pending["asset_id"],
+                                            "command": "ON",
+                                            "voltage": motor_pending["voltage"],
+                                            "duration_sec": motor_pending["duration_sec"],
+                                        }
+
+                                        on_topic = f"aquapod/test/{controller_id}/asset/set"
+
+                                        publish_mqtt_command(
+                                            topic=on_topic,
+                                            payload=json.dumps(on_payload),
+                                            qos=1,
+                                        )
+
+                                        # Update the existing execution record when ON is published.
+                                        EquipmentManualExecution.objects.filter(
+                                            id=motor_pending["manual_execution_id"]
+                                        ).update(action="ON")
+
+                                        # Keep the execution ID for ON ACK and completion handling.
+                                        active_key = (
+                                            f"manual_motor_active:{controller_code}:{asset_code}"
+                                        )
+                                        cache.set(
+                                            active_key,
+                                            motor_pending,
+                                            timeout=motor_pending["duration_sec"] + 300,
+                                        )
+
+                                        cache.delete(motor_pending_key)
+
+                                        logger.info(
+                                            "MANUAL MOTOR ON COMMAND PUBLISHED | Asset: %s",
+                                            asset_code,
+                                        )
+
+                            # =====================================
+                            # MANUAL MOTOR ON ACK HANDLING
+                            # =====================================
+
+                            if (
+                                command == "ON"
+                                and asset_code.endswith("_motor1")
+                            ):
+                                active_key = (
+                                    f"manual_motor_active:{controller_code}:{asset_code}"
+                                )
+
+                                motor_active = cache.get(active_key)
+
+                                if motor_active:
+                                    motor_on_success = (
+                                        data.get("accepted") is True
+                                        and str(data.get("motor", "")).upper() == "ON"
+                                        and str(data.get("controller_id", "")).casefold() == controller_code
+                                        and str(data.get("asset_id", "")).casefold() == asset_code
+                                    )
+
+                                    if motor_on_success:
+                                        updated = EquipmentManualExecution.objects.filter(
+                                            id=motor_active["manual_execution_id"],
+                                            action="ON",
+                                            ended_at__isnull=True,
+                                        ).update(
+                                            started_at=timezone.now()
+                                        )
+
+                                        if updated:
+
+                                            # Update motor configuration state to ON
+                                            StageEquipmentConfig.objects.filter(
+                                                stage__controller_id__iexact=controller_code,
+                                                equipment__code__iexact=asset_code,
+                                            ).update(
+                                                current_state="ON",
+                                                start_time=timezone.localtime().time(),
+                                            )
+
+                                            logger.info(
+                                                "MANUAL MOTOR ON ACK SUCCESS | Asset: %s",
+                                                asset_code,
+                                            )
+
+                                        else:
+                                            logger.warning(
+                                                "MANUAL MOTOR EXECUTION RECORD NOT UPDATED | Asset: %s",
+                                                asset_code,
+                                            )
+
+                                    else:
+                                        logger.warning(
+                                            "MANUAL MOTOR ON ACK FAILED | Asset: %s",
+                                            asset_code,
+                                        )
+                                        EquipmentManualExecution.objects.filter(
+                                            id=motor_active["manual_execution_id"],
+                                            ended_at__isnull=True,
+                                        ).update(
+                                            action="OFF",
+                                            ended_at=received_at,
+                                            duration_seconds=0,
+                                        )
+                                        cache.delete(active_key)
+
+
+                                                        
+                            # =====================================
+                            # MANUAL MOTOR OFF ACK
+                            # =====================================
+
+                            if command == "OFF" and asset_code.endswith("_motor1"):
+
+                                pending_key = (
+                                    f"manual_motor_off_pending:{controller_code}:{asset_code}"
+                                )
+
+                                motor_pending = cache.get(pending_key)
+
+                                if motor_pending:
+                                    off_ack_success = (
+                                        data.get("accepted") is True
+                                        and str(data.get("motor", "")).upper() == "OFF"
+                                        and str(data.get("controller_id", "")).casefold()
+                                            == controller_code
+                                        and str(data.get("asset_id", "")).casefold()
+                                            == asset_code
+                                    )
+
+                                    if off_ack_success:
+                                        motor_pending["off_ack_received"] = True
+
+                                        cache.set(
+                                            pending_key,
+                                            motor_pending,
+                                            timeout=300,
+                                        )
+
+                                        logger.info(
+                                            "MANUAL MOTOR OFF ACK RECEIVED | Asset: %s",
+                                            asset_code,
+                                        )
+                                    else:
+                                        cache.delete(pending_key)
+                                        logger.warning(
+                                            "MANUAL MOTOR OFF ACK FAILED | Asset: %s",
+                                            asset_code,
+                                        )
                             if command == "ENABLE" and ack_accepted:
                                 legacy_key = f"mqtt_ack:ENABLE:" f"{asset_code}"
 
                                 cache.set(
                                     legacy_key,
                                     ack_status,
-                                    timeout=3,
+                                    timeout=10,
                                 )
 
                             if ack_accepted:
@@ -657,6 +845,33 @@ class MQTTService:
 
                 equipment = config.equipment
 
+                controller_code = controller_id.casefold()
+                asset_code = asset_id.casefold()
+                motor_pending_key = (
+                    f"manual_motor_pending:{controller_code}:{asset_code}"
+                )
+                motor_active_key = (
+                    f"manual_motor_active:{controller_code}:{asset_code}"
+                )
+                motor_off_pending_key = (
+                    f"manual_motor_off_pending:{controller_code}:{asset_code}"
+                )
+                is_motor_off_completion = (
+                    asset_code.endswith("_motor1")
+                    and event in {"PROCESS_COMPLETED", "PROCESS_ABORTED"}
+                    and str(data.get("motor", "")).strip().upper() == "OFF"
+                )
+
+                def _clear_motor_completion_cache(
+                    keys=(
+                        motor_pending_key,
+                        motor_active_key,
+                        motor_off_pending_key,
+                    ),
+                ):
+                    for k in keys:
+                        cache.delete(k)
+
                 duplicate = StageBatchEventLog.objects.filter(
                     stage=stage,
                     controller_id__iexact=controller_id,
@@ -671,6 +886,8 @@ class MQTTService:
                 ).exists()
 
                 if duplicate:
+                    if is_motor_off_completion:
+                        transaction.on_commit(_clear_motor_completion_cache)
                     logger.info(
                         "Duplicate completion ignored | Asset: %s",
                         asset_id,
@@ -681,20 +898,43 @@ class MQTTService:
                 # deduplication to a short window: uptime values can repeat after reboot.
                 from datetime import timedelta
 
-                if StageBatchEventLog.objects.filter(
-                    stage=stage,
-                    equipment=equipment,
-                    controller_id__iexact=controller_id,
-                    device_id__iexact=asset_id,
-                    message_type="COMPLETION",
-                    event=event,
-                    parsed_payload=data,
-                    reason__in=[
-                        "RECONCILIATION_REQUIRED",
-                        "EXECUTION_RECONCILIATION_REQUIRED",
-                    ],
-                    received_at__gte=received_at - timedelta(seconds=2),
-                ).exists():
+                has_open_execution = (
+                    config.current_state != "OFF"
+                    or _physical_manual_executions()
+                    .filter(
+                        stage=stage,
+                        equipment=equipment,
+                        action="ON",
+                        ended_at__isnull=True,
+                    )
+                    .exists()
+                    or StageBatchEquipmentExecution.objects.filter(
+                        stage_batch__stage=stage,
+                        equipment=equipment,
+                        status="RUNNING",
+                        completed_at__isnull=True,
+                    ).exists()
+                )
+
+                if (
+                    not has_open_execution
+                    and StageBatchEventLog.objects.filter(
+                        stage=stage,
+                        equipment=equipment,
+                        controller_id__iexact=controller_id,
+                        device_id__iexact=asset_id,
+                        message_type="COMPLETION",
+                        event=event,
+                        parsed_payload=data,
+                        reason__in=[
+                            "RECONCILIATION_REQUIRED",
+                            "EXECUTION_RECONCILIATION_REQUIRED",
+                        ],
+                        received_at__gte=received_at - timedelta(seconds=2),
+                    ).exists()
+                ):
+                    if is_motor_off_completion:
+                        transaction.on_commit(_clear_motor_completion_cache)
                     logger.info(
                         "Duplicate unresolved completion ignored | Asset: %s", asset_id
                     )
@@ -736,14 +976,34 @@ class MQTTService:
 
                 batch_execution_id = data.get("batch_execution_id")
 
-                controller_code = controller_id.casefold()
-                asset_code = asset_id.casefold()
                 on_key = f"mqtt_pending:{controller_code}:{asset_code}"
                 off_key = f"{on_key}:OFF"
                 state_key = f"mqtt_state_timestamp:{controller_code}:{asset_code}"
                 pending_on = cache.get(on_key)
                 pending_off = cache.get(off_key)
                 last_state = cache.get(state_key)
+
+                # =====================================
+                # MANUAL MOTOR COMPLETION CORRELATION
+                # =====================================
+
+                motor_active = None
+                motor_off_pending = None
+
+                if is_motor_off_completion:
+                    motor_active = cache.get(motor_active_key)
+                    motor_off_pending = cache.get(motor_off_pending_key)
+                    transaction.on_commit(_clear_motor_completion_cache)
+
+                    if not manual_execution_id and motor_off_pending:
+                        manual_execution_id = motor_off_pending.get(
+                            "manual_execution_id"
+                        )
+
+                    if not manual_execution_id and motor_active:
+                        manual_execution_id = motor_active.get(
+                            "manual_execution_id"
+                        )
 
                 def matches(record, command):
                     return (
@@ -765,29 +1025,62 @@ class MQTTService:
                     except (ValueError, TypeError):
                         return None
 
-                # Require independent physical OFF feedback before releasing a restart.
+                now_ts = received_at.timestamp()
                 try:
-                    completed_ts = float(completion_timestamp)
-                    state_ts = float(last_state["timestamp"])
-                    now_ts = received_at.timestamp()
-                    physical_off = (
-                        last_state.get("state") == "OFF"
-                        and completed_ts <= state_ts <= now_ts + 5
-                        and -5 <= now_ts - completed_ts <= 30
-                        and -5 <= now_ts - state_ts <= 30
+                    completed_ts = (
+                        float(completion_timestamp)
+                        if completion_timestamp not in (None, "", 0)
+                        and not isinstance(completion_timestamp, bool)
+                        else now_ts
                     )
-                except (ValueError, TypeError, KeyError, OverflowError):
-                    physical_off = False
+                except (ValueError, TypeError, OverflowError):
+                    completed_ts = now_ts
 
                 off_sent = (
                     sent_at(pending_off, "off_sent_at")
                     if matches(pending_off, "OFF")
                     else None
                 )
+
+                # Confirm physical OFF from recent STATUS cache or explicit OFF fields in COMPLETION.
+                physical_off = False
+                if isinstance(last_state, dict) and last_state.get("state") == "OFF":
+                    try:
+                        state_ts = float(last_state["timestamp"])
+                        if -5 <= now_ts - state_ts <= 30 and (
+                            off_sent is None or state_ts >= off_sent.timestamp() - 1
+                        ):
+                            physical_off = True
+                    except (ValueError, TypeError, KeyError, OverflowError):
+                        physical_off = False
+
+                if not physical_off:
+                    reported_output = (
+                        str(
+                            data.get("pump")
+                            or data.get("motor")
+                            or data.get("valve")
+                            or ""
+                        )
+                        .strip()
+                        .upper()
+                    )
+                    contactor_ok = (
+                        "contactor" not in data
+                        or str(data.get("contactor") or "").strip().upper() == "OFF"
+                    )
+                    completion_reason = str(data.get("reason") or "").strip().upper()
+                    if reported_output == "OFF" and contactor_ok and (
+                        off_sent is not None
+                        or completion_reason in {"DURATION_COMPLETED", "MANUAL_OFF"}
+                        or event == "PROCESS_ABORTED"
+                    ):
+                        physical_off = True
+
                 linked_off = bool(
                     physical_off
                     and off_sent
-                    and off_sent.timestamp() <= completed_ts
+                    and off_sent.timestamp() <= completed_ts + 1
                     and pending_off.get("log_id")
                     and pending_off.get("phase")
                     in {"OFF_SENT", "OFF_ACKNOWLEDGED", "OFF_ACK_TIMEOUT"}
@@ -804,13 +1097,35 @@ class MQTTService:
                 if not manual_execution_id and not batch_execution_id and linked_off:
                     manual_execution_id = pending_off["log_id"]
 
-                if bool(manual_execution_id) == bool(batch_execution_id):
-                    logger.warning(
-                        "Completion requires execution correlation | Asset: %s | Event ID: %s",
-                        asset_id,
-                        event_log.id,
+                if not manual_execution_id and not batch_execution_id and physical_off:
+                    open_batch_exec = (
+                        StageBatchEquipmentExecution.objects.select_for_update()
+                        .filter(
+                            equipment=equipment,
+                            stage_batch__stage=stage,
+                            status="RUNNING",
+                            completed_at__isnull=True,
+                        )
+                        .order_by("-started_at", "-id")
+                        .first()
                     )
-                    return
+                    if open_batch_exec:
+                        batch_execution_id = open_batch_exec.id
+                    else:
+                        open_manual_exec = (
+                            _physical_manual_executions()
+                            .select_for_update()
+                            .filter(
+                                equipment=equipment,
+                                stage=stage,
+                                action="ON",
+                                ended_at__isnull=True,
+                            )
+                            .order_by("-started_at", "-id")
+                            .first()
+                        )
+                        if open_manual_exec:
+                            manual_execution_id = open_manual_exec.id
 
                 manual_execution = None
                 batch_execution = None
@@ -829,9 +1144,6 @@ class MQTTService:
                         .first()
                     )
 
-                    if not manual_execution:
-                        return
-
                 if batch_execution_id:
 
                     batch_execution = (
@@ -846,11 +1158,7 @@ class MQTTService:
                         .first()
                     )
 
-                    if not batch_execution:
-                        return
-
-                # Completion is not independent physical feedback. Do not close
-                # a running execution from completion alone.
+                # Completion is not independent physical feedback unless confirmed OFF.
                 if not physical_off:
                     logger.warning(
                         "COMPLETION awaiting verified OFF | Asset: %s | Event ID: %s",
@@ -863,27 +1171,88 @@ class MQTTService:
 
                     if manual_execution.started_at > received_at:
                         return
-                    if completed_ts < manual_execution.started_at.timestamp():
+                    if completed_ts < manual_execution.started_at.timestamp() - 1:
                         return
                     if manual_execution.ended_at is None:
                         manual_execution.ended_at = received_at
 
                     manual_execution.duration_seconds = (
-                        duration if duration_valid else None
+                        duration
+                        if duration_valid
+                        else max(
+                            0,
+                            int(
+                                (
+                                    received_at - manual_execution.started_at
+                                ).total_seconds()
+                            ),
+                        )
                     )
+                    manual_execution.action = "OFF"
 
                     manual_execution.save(
                         update_fields=[
+                            "action",
                             "ended_at",
                             "duration_seconds",
                         ]
+                    )
+
+                # =====================================
+                # MANUAL MOTOR COMPLETION CONFIG UPDATE
+                # =====================================
+
+                if is_motor_off_completion:
+                    remaining_open = list(
+                        _physical_manual_executions()
+                        .select_for_update()
+                        .filter(
+                            stage=stage,
+                            equipment=equipment,
+                            action="ON",
+                            ended_at__isnull=True,
+                            started_at__lte=received_at,
+                        )
+                    )
+                    for open_exec in remaining_open:
+                        open_exec.ended_at = received_at
+                        open_exec.action = "OFF"
+                        open_exec.duration_seconds = (
+                            duration
+                            if duration_valid
+                            else max(
+                                0,
+                                int((received_at - open_exec.started_at).total_seconds()),
+                            )
+                        )
+                        open_exec.save(
+                            update_fields=["action", "ended_at", "duration_seconds"]
+                        )
+
+                    config.current_state = "OFF"
+                    config.end_time = timezone.localtime(received_at).time()
+
+                    config.save(
+                        update_fields=[
+                            "current_state",
+                            "end_time",
+                            "updated_at",
+                        ]
+                    )
+
+                    logger.info(
+                        "MANUAL MOTOR CONFIG UPDATED TO OFF | "
+                        "Event: %s | Reason: %s | Config ID: %s",
+                        event,
+                        data.get("reason"),
+                        config.id,
                     )
 
                 if batch_execution:
 
                     if (
                         not batch_execution.started_at
-                        or completed_ts < batch_execution.started_at.timestamp()
+                        or completed_ts < batch_execution.started_at.timestamp() - 1
                     ):
                         return
                     batch_execution.completed_at = received_at
@@ -916,36 +1285,40 @@ class MQTTService:
 
                     event_log.stage_batch_id = batch_execution.stage_batch_id
 
-                if (
-                    physical_off
-                    and linked_off
-                    and manual_execution
-                    and pending_off.get("log_id") == manual_execution.id
-                ):
-                    newer = (
-                        _physical_manual_executions()
-                        .filter(
-                            stage=stage,
-                            equipment=equipment,
-                            action="ON",
-                            started_at__gt=manual_execution.started_at,
-                        )
-                        .exists()
+                # Ensure StageEquipmentConfig is set to OFF when no newer execution is active.
+                newer_manual = (
+                    _physical_manual_executions()
+                    .filter(
+                        stage=stage,
+                        equipment=equipment,
+                        action="ON",
+                        ended_at__isnull=True,
                     )
-                    active_batch = StageBatch.objects.filter(
-                        stage=stage, status__in=["SENT", "PENDING", "RUNNING"]
-                    ).exists()
-                    if not newer and not active_batch:
+                    .exists()
+                )
+                active_batch_exec = StageBatchEquipmentExecution.objects.filter(
+                    stage_batch__stage=stage,
+                    equipment=equipment,
+                    status="RUNNING",
+                ).exists()
+                if not newer_manual and not active_batch_exec:
+                    if config.current_state != "OFF":
                         config.current_state = "OFF"
                         config.end_time = timezone.localtime(received_at).time()
                         config.save(
                             update_fields=["current_state", "end_time", "updated_at"]
                         )
-                        records = [(off_key, pending_off["request_id"])]
-                        if pending_on:
-                            records.append((on_key, pending_on["request_id"]))
+                    records = []
+                    if matches(pending_off, "OFF") and pending_off.get("request_id"):
+                        records.append((off_key, pending_off["request_id"]))
+                    if matches(pending_on, "ON") and pending_on.get("request_id") and (
+                        not pending_off
+                        or pending_on.get("superseded_by_off") is True
+                    ):
+                        records.append((on_key, pending_on["request_id"]))
 
-                        def finalize_completion():
+                    if records:
+                        def finalize_completion(records=tuple(records)):
                             with transaction.atomic():
                                 StageEquipmentConfig.objects.select_for_update().get(
                                     pk=config.pk
@@ -972,6 +1345,18 @@ class MQTTService:
                         "reason",
                     ]
                 )
+
+                # Clear any prior unresolved completion/command markers for this asset if no open execution remains.
+                if not newer_manual and not active_batch_exec:
+                    StageBatchEventLog.objects.filter(
+                        stage=stage,
+                        equipment=equipment,
+                        reason__in=[
+                            "RECONCILIATION_REQUIRED",
+                            "EXECUTION_RECONCILIATION_REQUIRED",
+                        ],
+                        received_at__lte=received_at,
+                    ).exclude(pk=event_log.pk).update(reason="PHYSICAL_OFF_RECONCILED")
 
                 logger.info(
                     "COMPLETION EXECUTION CLOSED | "
@@ -1012,7 +1397,11 @@ class MQTTService:
 
             payload_controller = str(data.get("controller_id", "")).strip()
 
-            heartbeat = str(data.get("Heartbeat", "")).strip().upper()
+            heartbeat = (
+                str(data.get("Heartbeat") or data.get("heartbeat") or "")
+                .strip()
+                .upper()
+            )
 
             if payload_controller.casefold() != controller_id.casefold():
                 logger.warning(
@@ -1022,7 +1411,7 @@ class MQTTService:
                 )
                 return
 
-            if heartbeat != "ALIVE":
+            if heartbeat not in {"ALIVE", "FAULT"}:
                 logger.warning(
                     "Invalid heartbeat state | Controller: %s | State: %s",
                     controller_id,
@@ -1043,31 +1432,42 @@ class MQTTService:
                 return
 
             redis_key = f"iocl:controller:heartbeat:{controller_id.casefold()}"
+            prev_heartbeat = redis_bus.client.get(redis_key)
 
             # Refresh heartbeat TTL to 15 seconds.
             redis_bus.client.set(
                 redis_key,
-                "ALIVE",
+                heartbeat,
                 ex=15,
             )
 
-            # Update database only if the controller is currently offline.
-            # Mark stage ONLINE
+            # Update database when transitioning ONLINE or recovering from FAULT.
+            stage_updated = 0
             if stage.controller_status != "ONLINE":
+                stage_updated = (
+                    TreatmentStage.objects.filter(pk=stage.pk)
+                    .exclude(controller_status="ONLINE")
+                    .update(controller_status="ONLINE")
+                )
 
-                TreatmentStage.objects.filter(
-                    pk=stage.pk,
-                    controller_status="OFFLINE",
-                ).update(controller_status="ONLINE")
-
-                # Activate eligible equipment configurations
-                # Connectivity alone cannot establish equipment readiness.
-                updated_configs = 0
+            if heartbeat == "ALIVE" and (
+                stage_updated > 0 or prev_heartbeat == "FAULT"
+            ):
+                updated_configs = StageEquipmentConfig.objects.filter(
+                    stage_id=stage.pk,
+                    is_active=True,
+                    status="INACTIVE",
+                ).update(status="ACTIVE")
 
                 logger.info(
                     "CONTROLLER ONLINE | Stage: %s | Activated Configurations: %s",
                     stage.name,
                     updated_configs,
+                )
+            elif stage_updated > 0:
+                logger.info(
+                    "CONTROLLER ONLINE (FAULT HEARTBEAT) | Stage: %s",
+                    stage.name,
                 )
 
         except redis.RedisError:
@@ -1354,30 +1754,19 @@ class MQTTService:
                     data.get("time"),
                 )
 
-        # Clockless telemetry is already cached above using the server receipt.
-        # Never substitute receipt time for independent device freshness.
+        # Clockless or stale-RTC telemetry uses server receipt time with strict
+        # command/state validation below instead of being dropped altogether.
         clockless = device_datetime is None or data.get("rtc_valid") is False
-        if clockless:
-            self._store_unverified_status(
-                topic,
-                data,
-                controller_id,
-                event,
-                device_id,
-                "REPORTED_STATUS_SERVER_TIME_UNVERIFIED",
-            )
-            return
-        age = (status_received_at - device_datetime).total_seconds()
-        if not -5 <= age <= 30:
-            self._store_unverified_status(
-                topic,
-                data,
-                controller_id,
-                event,
-                device_id,
-                "STALE_DEVICE_TIMESTAMP",
-            )
-            return
+        stale_rtc = False
+        if not clockless:
+            age = (status_received_at - device_datetime).total_seconds()
+            if not -5 <= age <= 30:
+                stale_rtc = True
+
+        effective_clockless = clockless or stale_rtc
+        effective_datetime = (
+            status_received_at if effective_clockless else device_datetime
+        )
 
         received_time = timezone.localtime(status_received_at).time()
 
@@ -1507,8 +1896,6 @@ class MQTTService:
                 # =============================================
 
                 transitions = []
-                if clockless and batch is not None:
-                    return
 
                 # =============================================
                 # 11. HANDLE SYSTEM_STATUS
@@ -1668,26 +2055,29 @@ class MQTTService:
                 # =============================================
 
                 elif event in {"ASSET_STATUS", "MOTOR_STATUS"} and equipment:
-                    # Only explicit, timestamped physical feedback is authoritative.
-                    state = str(data.get("state") or "").upper()
+                    state = str(data.get("state") or "").strip().upper()
                     pump = (
                         str(data.get("pump") or data.get("motor") or "").strip().upper()
                     )
-                    contactor = str(data.get("contactor") or "").upper()
+                    contactor_present = "contactor" in data
+                    contactor = str(data.get("contactor") or "").strip().upper()
+                    feedback_valid_ok = data.get("feedback_valid") is not False
+                    contactor_ok = (not contactor_present) or (contactor == pump)
+                    contactor_active_ok = (
+                        "contactor_active" not in data
+                        or data["contactor_active"] is (pump == "ON")
+                    )
+                    valid_states = (
+                        {"ON", "RUNNING"}
+                        if pump == "ON"
+                        else {"OFF", "IDLE", "STOPPED", "FAULT"}
+                    )
                     if (
-                        data.get("feedback_valid") is True
+                        feedback_valid_ok
                         and pump in {"ON", "OFF"}
-                        and contactor == pump
-                        and (
-                            "contactor_active" not in data
-                            or data["contactor_active"] is (pump == "ON")
-                        )
-                        and state
-                        in (
-                            {"ON", "RUNNING"}
-                            if pump == "ON"
-                            else {"OFF", "IDLE", "STOPPED"}
-                        )
+                        and contactor_ok
+                        and contactor_active_ok
+                        and state in valid_states
                     ):
                         transitions.append(
                             {
@@ -1731,9 +2121,12 @@ class MQTTService:
                         )
 
                         if transition["operation"] == "PUMP" and (
-                            data.get("feedback_valid") is not True
-                            or data.get("contactor_active")
-                            is not (transition["new_state"] == "ON")
+                            data.get("feedback_valid") is False
+                            or (
+                                "contactor_active" in data
+                                and data.get("contactor_active")
+                                is not (transition["new_state"] == "ON")
+                            )
                         ):
                             logger.warning(
                                 "LEGACY PUMP FEEDBACK NOT VERIFIED | %s", device_id
@@ -1876,13 +2269,13 @@ class MQTTService:
 
                     if (
                         isinstance(last_timestamp, (int, float))
-                        and device_datetime.timestamp() < last_timestamp
+                        and effective_datetime.timestamp() < last_timestamp
                     ):
 
                         logger.warning(
                             "STALE STATUS IGNORED | " "Asset: %s | Timestamp: %s",
                             asset_code,
-                            device_datetime,
+                            effective_datetime,
                         )
 
                         continue
@@ -1892,7 +2285,7 @@ class MQTTService:
 
                     if (
                         isinstance(last_state, dict)
-                        and last_timestamp == device_datetime.timestamp()
+                        and last_timestamp == effective_datetime.timestamp()
                         and last_state.get("state") != new_state
                     ):
 
@@ -1953,7 +2346,7 @@ class MQTTService:
                                 ack_received = parse_datetime(ack["received_at"])
                                 ack_device = (
                                     None
-                                    if clockless
+                                    if effective_clockless
                                     else ack.get("controller_timestamp")
                                 )
                                 ack_device = (
@@ -2009,7 +2402,7 @@ class MQTTService:
                                     return False
                                 ack_device = (
                                     None
-                                    if clockless
+                                    if effective_clockless
                                     else (original_ack.get("timestamp") or None)
                                 )
                                 ack_device = (
@@ -2027,13 +2420,13 @@ class MQTTService:
                                 and sent <= ack_received <= status_received_at
                                 and (ack_received - sent).total_seconds() <= 2
                                 and (
-                                    clockless
+                                    effective_clockless
                                     or (
                                         (
                                             ack_device is None
-                                            or device_datetime.timestamp() >= ack_device
+                                            or effective_datetime.timestamp() >= ack_device
                                         )
-                                        and device_datetime.timestamp()
+                                        and effective_datetime.timestamp()
                                         >= sent.timestamp() - 5
                                     )
                                 )
@@ -2059,8 +2452,8 @@ class MQTTService:
                             off_confirmed,
                             status_received_at,
                         )
-                    if clockless:
-                        # Never use receipt ordering alone as proof of physical feedback.
+                    if effective_clockless:
+                        # Never accept explicitly invalid feedback.
                         feedback = [
                             a
                             for a in (
@@ -2076,19 +2469,15 @@ class MQTTService:
                         ]
                         if (
                             len(feedback) != 1
-                            or feedback[0].get("feedback_valid") is not True
+                            or feedback[0].get("feedback_valid") is False
                         ):
                             continue
-                        if not (on_confirmed if new_state == "ON" else off_confirmed):
-                            continue
-                        if StageBatchEventLog.objects.filter(
-                            stage=stage,
-                            equipment=current_equipment,
-                            reason__in=[
-                                "RECONCILIATION_REQUIRED",
-                                "EXECUTION_RECONCILIATION_REQUIRED",
-                            ],
-                        ).exists():
+                        if (
+                            new_state == "ON"
+                            and previous_state != "ON"
+                            and not batch
+                            and not on_confirmed
+                        ):
                             continue
                     finalize = []
 
@@ -2294,7 +2683,7 @@ class MQTTService:
 
                                 continue
 
-                            if device_datetime < manual_execution.started_at:
+                            if effective_datetime < manual_execution.started_at:
 
                                 logger.warning(
                                     "STALE OFF STATUS IGNORED | "
@@ -2359,7 +2748,7 @@ class MQTTService:
                             if (
                                 execution
                                 and execution.started_at
-                                and device_datetime >= execution.started_at
+                                and effective_datetime >= execution.started_at
                             ):
 
                                 execution.end_event = transition_event
@@ -2513,20 +2902,18 @@ class MQTTService:
                             bool(batch),
                         )
 
-                    # Resolve archived commands only from a fresh, explicit safe snapshot.
-                    # Never infer physical OFF from an ACK, heartbeat or cache expiry.
+                    # Resolve archived commands and unclosed completions from an explicit safe OFF snapshot.
                     if (
-                        not clockless
-                        and event in {"SYSTEM_STATUS", "ASSET_STATUS", "MOTOR_STATUS"}
+                        event in {"SYSTEM_STATUS", "ASSET_STATUS", "MOTOR_STATUS", "VALVE_CLOSED"}
                         and new_state == "OFF"
                         and config.current_state == "OFF"
                         and stage.is_active
                         and batch is None
-                        and data.get("controller_state") in {"READY", "IDLE"}
-                        and data.get("system_ready") is True
-                        and data.get("fault_active") is False
-                        and data.get("completion_pending") is False
-                        and data.get("configuration_locked") is False
+                        and data.get("controller_state", "IDLE") in {"READY", "IDLE"}
+                        and data.get("system_ready", True) is True
+                        and data.get("fault_active", False) is False
+                        and data.get("completion_pending", False) is False
+                        and data.get("configuration_locked", False) is False
                         and not pending_on
                         and not pending_off
                     ):
@@ -2538,20 +2925,16 @@ class MQTTService:
                                 else [data]
                             )
                             if isinstance(a, dict)
-                            and str(a.get("asset_id", "")).casefold() == asset_code
+                            and str(
+                                a.get("asset_id") or a.get("device_id") or ""
+                            ).casefold()
+                            == asset_code
                         ]
                         if (
                             len(feedback) == 1
-                            and feedback[0].get("feedback_valid") is True
-                            and feedback[0].get("fault_active") is False
-                            and feedback[0].get("completion_pending") is False
-                            and (
-                                event == "SYSTEM_STATUS"
-                                or (
-                                    feedback[0].get("start_delay_cleared") is True
-                                    and feedback[0].get("delay_remaining_ms") == 0
-                                )
-                            )
+                            and feedback[0].get("feedback_valid") is not False
+                            and feedback[0].get("fault_active", False) is False
+                            and feedback[0].get("completion_pending", False) is False
                             and not _physical_manual_executions()
                             .filter(
                                 stage=stage,
@@ -2571,15 +2954,20 @@ class MQTTService:
                                 equipment=current_equipment,
                                 controller_id__iexact=controller_id,
                                 device_id__iexact=asset_code,
-                                message_type="ACK",
+                                message_type__in=["ACK", "COMPLETION"],
                                 event__in=[
                                     "OFF_ACK_TIMEOUT",
                                     "OFF_REJECTED",
                                     "ON_ACK_TIMEOUT",
                                     "ON_REJECTED",
+                                    "PROCESS_COMPLETED",
+                                    "PROCESS_ABORTED",
                                 ],
-                                reason="RECONCILIATION_REQUIRED",
-                                received_at__lt=device_datetime,
+                                reason__in=[
+                                    "RECONCILIATION_REQUIRED",
+                                    "EXECUTION_RECONCILIATION_REQUIRED",
+                                ],
+                                received_at__lt=effective_datetime,
                             ).update(reason="PHYSICAL_OFF_RECONCILED")
                             if resolved:
                                 logger.info(
@@ -2621,7 +3009,7 @@ class MQTTService:
 
                     def store_state_timestamp(
                         key=state_timestamp_key,
-                        timestamp=device_datetime.timestamp(),
+                        timestamp=effective_datetime.timestamp(),
                         state=new_state,
                     ):
 
@@ -2633,7 +3021,7 @@ class MQTTService:
                                     "timestamp": timestamp,
                                     "state": state,
                                 },
-                                timeout=3,
+                                timeout=30,
                             )
 
                         except Exception:
@@ -2643,12 +3031,7 @@ class MQTTService:
                                 key,
                             )
 
-                    if not clockless:
-                        transaction.on_commit(store_state_timestamp)
-                    else:
-                        transaction.on_commit(
-                            lambda key=state_timestamp_key: cache.delete(key)
-                        )
+                    transaction.on_commit(store_state_timestamp)
                     transaction.on_commit(finalize_pending)
 
                 # =============================================

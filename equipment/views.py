@@ -37,7 +37,35 @@ from .serializers import (
     EquipmentOnOffSerializer,
     EquipmentSerializer,
     EquipmentTypeSerializer,
+    MotorOnSerializer
 )
+
+logger = logging.getLogger(__name__)
+
+import json
+import logging
+
+from django.core.cache import cache
+from django.db import transaction
+
+from rest_framework.views import APIView
+from rest_framework.response import Response
+from rest_framework import status
+
+from treatment_process.models import (
+    TreatmentStage,
+    StageBatch,
+    StageEquipmentConfig,
+)
+
+from equipment.models import (
+    EquipmentManualExecution,
+)
+
+from equipment.serializers import MotorOnSerializer
+
+from mqtt.redis_bus import publish_mqtt_command
+
 
 logger = logging.getLogger(__name__)
 
@@ -532,6 +560,93 @@ def _unresolved_asset_commands(stage, equipment):
     )
 
 
+def _fresh_off_telemetry_timestamp(controller_id, asset_id, max_age_seconds=15):
+    """Return fresh server timestamp (float) if Redis confirms asset is OFF and fault-free."""
+    from django.core.cache import cache
+
+    now_ts = timezone.now().timestamp()
+    controller_code = controller_id.casefold()
+    asset_code = asset_id.casefold()
+
+    snapshot = cache.get(f"mqtt_state_timestamp:{controller_code}:{asset_code}")
+    if isinstance(snapshot, dict) and snapshot.get("state") == "OFF":
+        ts = snapshot.get("timestamp")
+        if type(ts) in (int, float) and 0 <= now_ts - ts <= 30:
+            return ts
+
+    reported = cache.get(f"mqtt_reported_state:{controller_code}:{asset_code}")
+    if isinstance(reported, dict):
+        ts = reported.get("received_timestamp")
+        reported_state = str(reported.get("reported_state") or "").strip().upper()
+        payload = reported.get("payload") if isinstance(reported.get("payload"), dict) else {}
+        if (
+            type(ts) in (int, float)
+            and 0 <= now_ts - ts <= max_age_seconds
+            and reported.get("reported_output_state") == "OFF"
+            and reported_state in {"OFF", "IDLE", "STOPPED"}
+            and payload.get("fault_active") is not True
+            and payload.get("completion_pending") is not True
+            and payload.get("feedback_valid") is not False
+        ):
+            return ts
+
+    return None
+
+
+def _reconcile_from_fresh_off_telemetry(
+    stage,
+    equipment,
+    config,
+    controller_id,
+    asset_id,
+    pending_on_key,
+    pending_off_key,
+):
+    """Auto-reconcile older RECONCILIATION_REQUIRED logs when fresh OFF telemetry proves safe state."""
+    from django.core.cache import cache
+    from treatment_process.models import (
+        StageBatch,
+        StageBatchEquipmentExecution,
+        StageBatchEventLog,
+    )
+
+    unresolved = _unresolved_asset_commands(stage, equipment)
+    latest = unresolved.order_by("-received_at", "-id").first()
+    if latest is None:
+        return False
+
+    if (
+        not stage.is_active
+        or config.current_state != "OFF"
+        or cache.get(pending_on_key)
+        or cache.get(pending_off_key)
+        or _physical_manual_executions()
+        .filter(stage=stage, equipment=equipment, action="ON", ended_at__isnull=True)
+        .exists()
+        or StageBatch.objects.filter(
+            stage=stage, status__in=["SENT", "PENDING", "RUNNING"]
+        ).exists()
+        or StageBatchEquipmentExecution.objects.filter(
+            stage_batch__stage=stage, equipment=equipment, status="RUNNING"
+        ).exists()
+    ):
+        return False
+
+    off_ts = _fresh_off_telemetry_timestamp(controller_id, asset_id)
+    if off_ts is None or off_ts <= latest.received_at.timestamp():
+        return False
+
+    resolved = unresolved.update(reason="PHYSICAL_OFF_RECONCILED")
+    StageBatchEventLog.objects.filter(
+        stage=stage,
+        equipment=equipment,
+        message_type="COMPLETION",
+        reason__in=["RECONCILIATION_REQUIRED", "EXECUTION_RECONCILIATION_REQUIRED"],
+        received_at__lt=timezone.now(),
+    ).update(reason="PHYSICAL_OFF_RECONCILED")
+    return bool(resolved)
+
+
 def _check_duplicate_off(
     config,
     stage,
@@ -580,6 +695,15 @@ def _check_duplicate_off(
             or controller_status != "ONLINE"
         ):
             return None
+        _reconcile_from_fresh_off_telemetry(
+            stage,
+            equipment,
+            config,
+            controller_id,
+            asset_id,
+            pending_on_key,
+            pending_off_key,
+        )
         if _unresolved_asset_commands(stage, equipment).exists():
             return None
         if StageBatch.objects.filter(
@@ -591,17 +715,7 @@ def _check_duplicate_off(
         ).exists():
             return None
 
-        # Only the verified STATUS handler writes this cache entry.
-        snapshot = cache.get(
-            f"mqtt_state_timestamp:{controller_id.casefold()}:{asset_id.casefold()}"
-        )
-        if not isinstance(snapshot, dict) or snapshot.get("state") != "OFF":
-            return None
-        timestamp = snapshot.get("timestamp")
-        if type(timestamp) not in (int, float):
-            return None
-        age = timezone.now().timestamp() - timestamp
-        if not 0 <= age <= 30:
+        if _fresh_off_telemetry_timestamp(controller_id, asset_id) is None:
             return None
 
         logger.info(
@@ -695,6 +809,43 @@ def _archive_failed_asset_command(
     except Exception:
         logger.exception("Failed to archive asset command %s", request_id)
     return result
+
+
+def _clear_off_command_cache(
+    pending_off_key,
+    off_ack_key,
+    pending_on_key,
+    request_id,
+    config_id,
+):
+    """Immediately clear OFF command Redis keys after receiving OFF ACK."""
+    from django.core.cache import cache
+
+    cleared = False
+    try:
+        with transaction.atomic():
+            StageEquipmentConfig.objects.select_for_update().filter(
+                pk=config_id
+            ).first()
+            pending_off = cache.get(pending_off_key)
+            if (
+                isinstance(pending_off, dict)
+                and pending_off.get("request_id") == request_id
+            ):
+                cleared = bool(cache.delete(pending_off_key))
+            cache.delete(off_ack_key)
+            pending_on = cache.get(pending_on_key)
+            if (
+                isinstance(pending_on, dict)
+                and pending_on.get("superseded_by_off") is True
+                and pending_on.get("superseded_by_request_id") == request_id
+            ):
+                cache.delete(pending_on_key)
+    except Exception:
+        logger.exception(
+            "Failed to clear OFF command cache | Request ID: %s", request_id
+        )
+    return cleared
 
 
 def _physical_manual_executions():
@@ -798,8 +949,23 @@ def _record_ack_response_timing(
                 if command == "OFF" and prior["command"] == "ON":
                     start = prior_at
                 elif command == "ON" and prior["command"] == "ON":
-                    # Do not silently overwrite an unclosed command interval.
-                    return result
+                    if config.current_state != "OFF":
+                        # Do not silently overwrite an unclosed active command interval.
+                        return result
+                    orphaned_id = prior.get("manual_execution_id")
+                    if orphaned_id:
+                        EquipmentManualExecution.objects.filter(
+                            pk=orphaned_id,
+                            equipment_id=config.equipment_id,
+                            stage_id=config.stage_id,
+                            action="ON",
+                            ended_at__isnull=True,
+                        ).update(
+                            ended_at=received,
+                            duration_seconds=max(
+                                0, int((received - prior_at).total_seconds())
+                            ),
+                        )
             if start is not None:
                 local_start = timezone.localtime(start)
                 result.update(
@@ -1007,7 +1173,8 @@ class ValveOnView(APIView):
                 )
 
             existing_log = (
-                EquipmentManualExecution.objects.select_for_update()
+                _physical_manual_executions()
+                .select_for_update()
                 .filter(
                     equipment=equipment,
                     stage=stage,
@@ -1073,6 +1240,16 @@ class ValveOnView(APIView):
                 )
 
             from treatment_process.models import StageBatchEventLog
+
+            _reconcile_from_fresh_off_telemetry(
+                stage,
+                equipment,
+                config,
+                controller_id,
+                asset_id,
+                pending_key,
+                pending_off_key,
+            )
 
             if _unresolved_asset_commands(stage, equipment).exists():
                 return Response(
@@ -1180,7 +1357,7 @@ class ValveOnView(APIView):
                 registered = cache.add(
                     pending_key,
                     pending_data,
-                    timeout=3,
+                    timeout=15,
                 )
 
                 if not registered:
@@ -1293,7 +1470,7 @@ class ValveOnView(APIView):
                 cache.set(
                     pending_key,
                     current_pending,
-                    timeout=3,
+                    timeout=15,
                 )
 
                 subscriber_count = publish_mqtt_command(
@@ -1448,12 +1625,16 @@ class ValveOnView(APIView):
                     ],
                 ).exists()
 
-                open_execution = EquipmentManualExecution.objects.filter(
-                    equipment=equipment,
-                    stage=stage,
-                    action="ON",
-                    ended_at__isnull=True,
-                ).exists()
+                open_execution = (
+                    _physical_manual_executions()
+                    .filter(
+                        equipment=equipment,
+                        stage=stage,
+                        action="ON",
+                        ended_at__isnull=True,
+                    )
+                    .exists()
+                )
 
                 if (
                     not config.is_active
@@ -1520,7 +1701,7 @@ class ValveOnView(APIView):
                 cache.set(
                     pending_key,
                     current_pending,
-                    timeout=3,
+                    timeout=15,
                 )
 
                 on_payload = {
@@ -1681,7 +1862,7 @@ class ValveOnView(APIView):
                     cache.set(
                         pending_key,
                         current_pending,
-                        timeout=3,
+                        timeout=15,
                     )
 
                 elif cache.get(pending_off_key):
@@ -2179,7 +2360,8 @@ class ValveOffView(APIView):
                 )
 
                 open_log = (
-                    EquipmentManualExecution.objects.select_for_update()
+                    _physical_manual_executions()
+                    .select_for_update()
                     .filter(
                         equipment=equipment,
                         stage=stage,
@@ -2265,7 +2447,7 @@ class ValveOffView(APIView):
                     cache.set(
                         pending_off_key,
                         pending_data,
-                        timeout=3,
+                        timeout=15,
                     )
 
                     pending_on = cache.get(pending_on_key)
@@ -2283,7 +2465,7 @@ class ValveOffView(APIView):
                         cache.set(
                             pending_on_key,
                             pending_on,
-                            timeout=3,
+                            timeout=15,
                         )
 
                         logger.info(
@@ -2307,7 +2489,7 @@ class ValveOffView(APIView):
                     cache.set(
                         pending_off_key,
                         pending_data,
-                        timeout=3,
+                        timeout=15,
                     )
 
                 except Exception:
@@ -2488,6 +2670,13 @@ class ValveOffView(APIView):
                 command_topic,
                 {"command_status": "REJECTED", "ack": off_ack},
             )
+            _clear_off_command_cache(
+                pending_off_key,
+                off_ack_key,
+                pending_on_key,
+                request_id,
+                config.id,
+            )
 
             logger.warning(
                 "VALVE OFF REJECTED | " "Controller: %s | Asset: %s | Reason: %s",
@@ -2518,22 +2707,6 @@ class ValveOffView(APIView):
                 status=status.HTTP_409_CONFLICT,
             )
 
-        tracking_updated = self._update_pending_off(
-            pending_off_key=pending_off_key,
-            request_id=request_id,
-            config_id=config.id,
-            updates={
-                "phase": "OFF_ACKNOWLEDGED",
-                "command_status": "ACKNOWLEDGED",
-                "ack_status": off_ack.get("status"),
-                "ack_reason": off_ack.get("reason"),
-                "ack_timestamp": off_ack.get("received_timestamp"),
-                "ack_received_at": off_ack.get("received_at"),
-                "ack_received_timestamp": off_ack.get("received_timestamp"),
-                "ack_event_log_id": off_ack.get("event_log_id"),
-            },
-        )
-
         ack_timing = _record_ack_response_timing(
             config.id,
             controller_id,
@@ -2543,6 +2716,14 @@ class ValveOffView(APIView):
             request_id,
             request.user.id,
             off_sent_at,
+        )
+
+        tracking_updated = _clear_off_command_cache(
+            pending_off_key,
+            off_ack_key,
+            pending_on_key,
+            request_id,
+            config.id,
         )
 
         config, open_log, physical_state_confirmed = self._wait_for_physical_stop(
@@ -2810,7 +2991,7 @@ class ValveOffView(APIView):
                 cache.set(
                     pending_off_key,
                     pending,
-                    timeout=3,
+                    timeout=15,
                 )
 
                 return True
@@ -2992,7 +3173,8 @@ class MotorOnView(APIView):
                 )
 
             existing_log = (
-                EquipmentManualExecution.objects.select_for_update()
+                _physical_manual_executions()
+                .select_for_update()
                 .filter(
                     equipment=equipment,
                     stage=stage,
@@ -3058,6 +3240,16 @@ class MotorOnView(APIView):
                 )
 
             from treatment_process.models import StageBatchEventLog
+
+            _reconcile_from_fresh_off_telemetry(
+                stage,
+                equipment,
+                config,
+                controller_id,
+                asset_id,
+                pending_key,
+                pending_off_key,
+            )
 
             if _unresolved_asset_commands(stage, equipment).exists():
                 return Response(
@@ -3165,7 +3357,7 @@ class MotorOnView(APIView):
                 registered = cache.add(
                     pending_key,
                     pending_data,
-                    timeout=3,
+                    timeout=15,
                 )
 
                 if not registered:
@@ -3278,7 +3470,7 @@ class MotorOnView(APIView):
                 cache.set(
                     pending_key,
                     current_pending,
-                    timeout=3,
+                    timeout=15,
                 )
 
                 subscriber_count = publish_mqtt_command(
@@ -3433,12 +3625,16 @@ class MotorOnView(APIView):
                     ],
                 ).exists()
 
-                open_execution = EquipmentManualExecution.objects.filter(
-                    equipment=equipment,
-                    stage=stage,
-                    action="ON",
-                    ended_at__isnull=True,
-                ).exists()
+                open_execution = (
+                    _physical_manual_executions()
+                    .filter(
+                        equipment=equipment,
+                        stage=stage,
+                        action="ON",
+                        ended_at__isnull=True,
+                    )
+                    .exists()
+                )
 
                 if (
                     not config.is_active
@@ -3505,7 +3701,7 @@ class MotorOnView(APIView):
                 cache.set(
                     pending_key,
                     current_pending,
-                    timeout=3,
+                    timeout=15,
                 )
 
                 on_payload = {
@@ -3666,7 +3862,7 @@ class MotorOnView(APIView):
                     cache.set(
                         pending_key,
                         current_pending,
-                        timeout=3,
+                        timeout=15,
                     )
 
                 elif cache.get(pending_off_key):
@@ -4159,7 +4355,8 @@ class MotorOffView(APIView):
                 )
 
                 open_log = (
-                    EquipmentManualExecution.objects.select_for_update()
+                    _physical_manual_executions()
+                    .select_for_update()
                     .filter(
                         equipment=equipment,
                         stage=stage,
@@ -4245,7 +4442,7 @@ class MotorOffView(APIView):
                     cache.set(
                         pending_off_key,
                         pending_data,
-                        timeout=3,
+                        timeout=15,
                     )
 
                     pending_on = cache.get(pending_on_key)
@@ -4263,7 +4460,7 @@ class MotorOffView(APIView):
                         cache.set(
                             pending_on_key,
                             pending_on,
-                            timeout=3,
+                            timeout=15,
                         )
 
                         logger.info(
@@ -4287,7 +4484,7 @@ class MotorOffView(APIView):
                     cache.set(
                         pending_off_key,
                         pending_data,
-                        timeout=3,
+                        timeout=15,
                     )
 
                 except Exception:
@@ -4468,6 +4665,13 @@ class MotorOffView(APIView):
                 command_topic,
                 {"command_status": "REJECTED", "ack": off_ack},
             )
+            _clear_off_command_cache(
+                pending_off_key,
+                off_ack_key,
+                pending_on_key,
+                request_id,
+                config.id,
+            )
 
             # Controller003 reports an idempotent OFF rejection. This is
             # diagnostic only: it does not establish physical OFF or release
@@ -4535,22 +4739,6 @@ class MotorOffView(APIView):
                 status=status.HTTP_409_CONFLICT,
             )
 
-        tracking_updated = self._update_pending_off(
-            pending_off_key=pending_off_key,
-            request_id=request_id,
-            config_id=config.id,
-            updates={
-                "phase": "OFF_ACKNOWLEDGED",
-                "command_status": "ACKNOWLEDGED",
-                "ack_status": off_ack.get("status"),
-                "ack_reason": off_ack.get("reason"),
-                "ack_timestamp": off_ack.get("received_timestamp"),
-                "ack_received_at": off_ack.get("received_at"),
-                "ack_received_timestamp": off_ack.get("received_timestamp"),
-                "ack_event_log_id": off_ack.get("event_log_id"),
-            },
-        )
-
         ack_timing = _record_ack_response_timing(
             config.id,
             controller_id,
@@ -4560,6 +4748,14 @@ class MotorOffView(APIView):
             request_id,
             request.user.id,
             off_sent_at,
+        )
+
+        tracking_updated = _clear_off_command_cache(
+            pending_off_key,
+            off_ack_key,
+            pending_on_key,
+            request_id,
+            config.id,
         )
 
         config, open_log, physical_state_confirmed = self._wait_for_physical_stop(
@@ -4827,7 +5023,7 @@ class MotorOffView(APIView):
                 cache.set(
                     pending_off_key,
                     pending,
-                    timeout=3,
+                    timeout=15,
                 )
 
                 return True
@@ -6943,4 +7139,601 @@ class AssetOverviewAPIView(APIView):
                 "fault": fault_count,
                 "unclassified": unclassified_count,
             }
+        )
+
+class MixingMotorOnAPIView(APIView):
+
+    def post(self, request):
+
+        if not request.user.is_authenticated:
+            return Response(
+                {
+                    "success": False,
+                    "message": "Authentication required. Please log in."
+                },
+                status=status.HTTP_401_UNAUTHORIZED,
+            )
+
+        # =========================================
+        # 1. VALIDATE REQUEST DATA
+        # =========================================
+
+        serializer = MotorOnSerializer(data=request.data)
+
+        if not serializer.is_valid():
+
+            return Response(
+                {
+                    "success": False,
+                    "message": "Invalid request data",
+                    "errors": serializer.errors,
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        stage_id = serializer.validated_data["stage_id"]
+        equipment_id = serializer.validated_data["equipment_id"]
+        voltage = serializer.validated_data["voltage"]
+        duration_sec = serializer.validated_data["duration_sec"]
+
+        MIN_MOTOR_VOLTAGE = 1.3  # Example only
+        MAX_MOTOR_VOLTAGE = 3.3  # Example only
+
+        if not MIN_MOTOR_VOLTAGE <= voltage <= MAX_MOTOR_VOLTAGE:
+            return Response(
+                {
+                    "success": False,
+                    "message": (
+                        f"Voltage must be between "
+                        f"{MIN_MOTOR_VOLTAGE}V and {MAX_MOTOR_VOLTAGE}V."
+                    ),
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        # controller_code = controller_id.casefold()
+        # asset_code = asset_id.casefold()
+
+        # =========================================
+        # 2. CHECK TREATMENT STAGE
+        # =========================================
+
+        stage = TreatmentStage.objects.filter(
+            id=stage_id,
+            is_active=True,
+        ).first()
+
+        if not stage:
+            return Response(
+                {
+                    "success": False,
+                    "message": "Treatment stage not found or inactive",
+                },
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        controller_id = stage.controller_id
+        controller_code = controller_id.casefold()
+
+        # =========================================
+        # 3. CHECK CONTROLLER STATUS
+        # =========================================
+
+        if stage.controller_status != "ONLINE":
+
+            return Response(
+                {
+                    "success": False,
+                    "message": "Controller is offline",
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        # =========================================
+        # 4. CHECK MOTOR CONFIGURATION
+        # =========================================
+
+        equipment_config = (
+            StageEquipmentConfig.objects.select_related(
+                "equipment",
+                "stage",
+            )
+            .filter(
+                stage=stage,
+                equipment_id=equipment_id,
+                is_active=True,
+                status="ACTIVE",
+            )
+            .first()
+        )
+
+        if not equipment_config:
+            return Response(
+                {
+                    "success": False,
+                    "message": "Motor is not configured or inactive for this stage",
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        asset_id = equipment_config.equipment.code
+        asset_code = asset_id.casefold()
+
+        if not equipment_config:
+
+            return Response(
+                {
+                    "success": False,
+                    "message": "Motor is not configured or inactive for this stage",
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        # =========================================
+        # 5. ENSURE THIS IS A MOTOR ASSET
+        # =========================================
+
+        if not asset_code.endswith("_motor1"):
+
+            return Response(
+                {
+                    "success": False,
+                    "message": "This API is only for the mixing motor",
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        # =========================================
+        # 6. CHECK TREATMENT BATCH STATUS
+        # =========================================
+
+        running_batch = StageBatch.objects.filter(
+            stage=stage,
+            status="RUNNING",
+        ).first()
+
+        if running_batch:
+
+            return Response(
+                {
+                    "success": False,
+                    "message": (
+                        "Treatment stage is currently running. "
+                        "Stop the treatment process before manual motor operation."
+                    ),
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        # =========================================
+        # 7. CHECK EXISTING MANUAL REQUEST
+        # =========================================
+
+        pending_key = (
+            f"manual_motor_pending:"
+            f"{controller_code}:"
+            f"{asset_code}"
+        )
+
+        active_key = (
+            f"manual_motor_active:"
+            f"{controller_code}:"
+            f"{asset_code}"
+        )
+
+        if cache.get(pending_key) or cache.get(active_key):
+
+            return Response(
+                {
+                    "success": False,
+                    "message": "A manual motor operation is already in progress",
+                },
+                status=status.HTTP_409_CONFLICT,
+            )
+
+        # =========================================
+        # 8. CREATE MANUAL EXECUTION RECORD
+        # =========================================
+
+        manual_execution = None
+
+        try:
+
+            with transaction.atomic():
+
+                equipment_config = StageEquipmentConfig.objects.select_for_update().get(
+                    pk=equipment_config.pk
+                )
+
+                if equipment_config.current_state != "OFF":
+                    return Response(
+                        {
+                            "success": False,
+                            "message": "Motor is already ON.",
+                        },
+                        status=status.HTTP_409_CONFLICT,
+                    )
+
+                if (
+                    _physical_manual_executions()
+                    .filter(
+                        equipment=equipment_config.equipment,
+                        stage=stage,
+                        action="ON",
+                        ended_at__isnull=True,
+                    )
+                    .exists()
+                ):
+                    return Response(
+                        {
+                            "success": False,
+                            "message": "An open manual motor execution already exists.",
+                        },
+                        status=status.HTTP_409_CONFLICT,
+                    )
+
+                manual_execution = EquipmentManualExecution.objects.create(
+                    equipment=equipment_config.equipment,
+                    stage=stage,
+                    action="ON",
+                    started_at=timezone.now(),
+                    performed_by=request.user,
+                )
+
+                # =========================================
+                # 9. PREPARE PENDING REQUEST DATA
+                # =========================================
+
+                pending_data = {
+                    "controller_id": stage.controller_id,
+                    "asset_id": asset_id,
+                    "voltage": voltage,
+                    "duration_sec": duration_sec,
+                    "manual_execution_id": manual_execution.id,
+                    "performed_by_id": request.user.id,
+                }
+
+                # =========================================
+                # 10. STORE REQUEST IN CACHE
+                # =========================================
+
+                cache.set(
+                    pending_key,
+                    pending_data,
+                    timeout=duration_sec + 300,
+                )
+
+            # =========================================
+            # 11. PUBLISH ENABLE COMMAND AFTER COMMIT
+            # =========================================
+
+            enable_payload = {
+                "asset_id": asset_id,
+                "command": "ENABLE",
+            }
+
+            enable_topic = (
+                f"aquapod/test/{stage.controller_id}/asset/set"
+            )
+
+            publish_result = publish_mqtt_command(
+                topic=enable_topic,
+                payload=json.dumps(enable_payload),
+                qos=1,
+            )
+
+            if not publish_result:
+
+                raise RuntimeError(
+                    "Failed to queue ENABLE command"
+                )
+
+        except Exception:
+
+            logger.exception(
+                "MANUAL MOTOR REQUEST FAILED | "
+                "Controller: %s | Asset: %s",
+                controller_id,
+                asset_id,
+            )
+
+            cache.delete(pending_key)
+            if manual_execution is not None:
+                now = timezone.now()
+                EquipmentManualExecution.objects.filter(
+                    pk=manual_execution.pk, ended_at__isnull=True
+                ).update(action="OFF", ended_at=now, duration_seconds=0)
+
+            return Response(
+                {
+                    "success": False,
+                    "message": "Failed to create or publish manual motor request",
+                },
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        # =========================================
+        # 12. API RESPONSE
+        # =========================================
+
+        logger.info(
+            "MANUAL MOTOR ENABLE REQUEST CREATED | "
+            "Execution ID: %s | Controller: %s | Asset: %s",
+            manual_execution.id,
+            controller_id,
+            asset_id,
+        )
+
+        return Response(
+            {
+                "success": True,
+                "message": (
+                    "Manual motor request created. "
+                    "Waiting for ENABLE acknowledgement."
+                ),
+                "data": {
+                    "execution_id": manual_execution.id,
+                    "controller_id": stage.controller_id,
+                    "stage_id": stage.id,
+                    "stage_name": stage.name,
+                    "equipment_id": equipment_config.equipment.id,
+                    "asset_id": asset_id,
+                    "voltage": voltage,
+                    "duration_sec": duration_sec,
+                    "status": "ENABLE_PENDING",
+                    "motor": "OFF",
+                },
+            },
+            status=status.HTTP_202_ACCEPTED,
+        )
+
+class MixingMotorOffAPIView(APIView):
+
+    def post(self, request):
+
+        # =========================================
+        # 1. VALIDATE REQUEST DATA
+        # =========================================
+
+        stage_id = request.data.get("stage_id")
+        equipment_id = request.data.get("equipment_id")
+
+        if not stage_id or not equipment_id:
+            return Response(
+                {
+                    "success": False,
+                    "message": "stage_id and equipment_id are required."
+                },
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        # =========================================
+        # 2. CHECK TREATMENT STAGE
+        # =========================================
+
+        stage = TreatmentStage.objects.filter(
+            id=stage_id,
+            is_active=True
+        ).first()
+
+        if not stage:
+            return Response(
+                {
+                    "success": False,
+                    "message": "Treatment stage not found or inactive."
+                },
+                status=status.HTTP_404_NOT_FOUND
+            )
+
+        controller_id = stage.controller_id
+        controller_code = controller_id.casefold()
+
+        # =========================================
+        # 3. CHECK CONTROLLER STATUS
+        # =========================================
+
+        if stage.controller_status != "ONLINE":
+            return Response(
+                {
+                    "success": False,
+                    "message": "Controller is offline."
+                },
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        # =========================================
+        # 4. CHECK MOTOR CONFIGURATION
+        # =========================================
+
+        equipment_config = (
+            StageEquipmentConfig.objects
+            .select_related("equipment", "stage")
+            .filter(
+                stage=stage,
+                equipment_id=equipment_id,
+                is_active=True,
+                status="ACTIVE"
+            )
+            .first()
+        )
+
+        if not equipment_config:
+            return Response(
+                {
+                    "success": False,
+                    "message": "Active motor configuration not found."
+                },
+                status=status.HTTP_404_NOT_FOUND
+            )
+
+        asset_id = equipment_config.equipment.code
+        asset_code = asset_id.casefold()
+
+        # =========================================
+        # 5. ENSURE THIS IS A MOTOR ASSET
+        # =========================================
+
+        if not asset_code.endswith("_motor1"):
+            return Response(
+                {
+                    "success": False,
+                    "message": "This API is only for the mixing motor."
+                },
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        # =========================================
+        # 6. CHECK MOTOR STATE
+        # =========================================
+
+        if equipment_config.current_state != "ON":
+            return Response(
+                {
+                    "success": False,
+                    "message": "Motor is already OFF."
+                },
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        # =========================================
+        # 7. FIND ACTIVE MANUAL EXECUTION
+        # =========================================
+
+        manual_execution = (
+            EquipmentManualExecution.objects.filter(
+                equipment=equipment_config.equipment,
+                stage=stage,
+                action="ON",
+                ended_at__isnull=True
+            )
+            .order_by("-created_at")
+            .first()
+        )
+
+        if not manual_execution:
+            return Response(
+                {
+                    "success": False,
+                    "message": "No active manual motor execution found."
+                },
+                status=status.HTTP_404_NOT_FOUND
+            )
+
+        # =========================================
+        # 8. CHECK EXISTING OFF REQUEST
+        # =========================================
+
+        pending_key = (
+            f"manual_motor_off_pending:"
+            f"{controller_code}:{asset_code}"
+        )
+
+        if cache.get(pending_key):
+            return Response(
+                {
+                    "success": False,
+                    "message": "Motor OFF command is already pending."
+                },
+                status=status.HTTP_409_CONFLICT
+            )
+
+        # =========================================
+        # 9. PREPARE OFF COMMAND
+        # =========================================
+
+        off_payload = {
+            "asset_id": asset_id,
+            "command": "OFF"
+        }
+
+        off_topic = (
+            f"aquapod/test/{controller_id}/asset/set"
+        )
+
+        # =========================================
+        # 10. STORE PENDING REQUEST
+        # =========================================
+
+        pending_data = {
+            "manual_execution_id": manual_execution.id,
+            "stage_id": stage.id,
+            "equipment_id": equipment_config.equipment_id,
+            "equipment_config_id": equipment_config.id,
+            "controller_id": controller_id,
+            "asset_id": asset_id,
+            "off_ack_received": False,
+        }
+
+        try:
+
+            cache.set(
+                pending_key,
+                pending_data,
+                timeout=300
+            )
+
+            # =========================================
+            # 11. PUBLISH OFF COMMAND
+            # =========================================
+
+            publish_result = publish_mqtt_command(
+                topic=off_topic,
+                payload=json.dumps(off_payload),
+                qos=1
+            )
+
+            if publish_result is None:
+                raise RuntimeError(
+                    "Failed to queue OFF command."
+                )
+
+        except Exception:
+
+            cache.delete(pending_key)
+
+            logger.exception(
+                "MANUAL MOTOR OFF COMMAND FAILED | "
+                "Controller: %s | Asset: %s",
+                controller_id,
+                asset_id
+            )
+
+            return Response(
+                {
+                    "success": False,
+                    "message": "Failed to publish motor OFF command."
+                },
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR
+            )
+
+        # =========================================
+        # 12. API RESPONSE
+        # =========================================
+
+        logger.info(
+            "MANUAL MOTOR OFF REQUEST CREATED | "
+            "Execution ID: %s | Controller: %s | Asset: %s",
+            manual_execution.id,
+            controller_id,
+            asset_id
+        )
+
+        return Response(
+            {
+                "success": True,
+                "message": (
+                    "Motor OFF command sent. "
+                    "Waiting for acknowledgement."
+                ),
+                "data": {
+                    "execution_id": manual_execution.id,
+                    "stage_id": stage.id,
+                    "equipment_id": equipment_config.equipment_id,
+                    "controller_id": controller_id,
+                    "asset_id": asset_id,
+                    "command": "OFF",
+                    "status": "ACK_PENDING"
+                }
+            },
+            status=status.HTTP_202_ACCEPTED
         )
