@@ -31,4 +31,4 @@ IOCL-mobile-app-backend/
 ├── requirements.txt
 ├── README.md
 ├── .gitignore
-└── venv/
+└── venv/# IOCL-mobile-app-backend-COPY
