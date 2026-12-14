@@ -8,8 +8,9 @@ from .publisher import MQTTPublisher
 from .subscriber import MQTTSubscriber
 from django.utils import timezone
 from django.conf import settings
-from django.db import transaction
+from django.db import close_old_connections, transaction
 from .topics import (
+    CONTROLLER_HEARTBEAT_TIMEOUT_SECONDS,
     MQTT_SUBSCRIPTION_TOPICS,
     DEVICE_STATUS,
 )
@@ -1434,11 +1435,11 @@ class MQTTService:
             redis_key = f"iocl:controller:heartbeat:{controller_id.casefold()}"
             prev_heartbeat = redis_bus.client.get(redis_key)
 
-            # Refresh heartbeat TTL to 15 seconds.
+            # Refresh heartbeat TTL using configured timeout.
             redis_bus.client.set(
                 redis_key,
                 heartbeat,
-                ex=15,
+                ex=CONTROLLER_HEARTBEAT_TIMEOUT_SECONDS,
             )
 
             # Update database when transitioning ONLINE or recovering from FAULT.
@@ -3572,6 +3573,14 @@ class MQTTService:
     #                               Main message router
     # ------------------------------------------------------------------
     def handle_device_message(self, message):
+        """Ensure DB connections are fresh around each MQTT callback."""
+        close_old_connections()
+        try:
+            self._dispatch_device_message(message)
+        finally:
+            close_old_connections()
+
+    def _dispatch_device_message(self, message):
 
         received_at = getattr(message, "received_at", None) or timezone.now()
         topic = message.topic
