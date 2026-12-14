@@ -7,6 +7,7 @@ from .client import MQTTClient
 from .publisher import MQTTPublisher
 from .subscriber import MQTTSubscriber
 from django.utils import timezone
+from django.conf import settings
 from django.db import transaction
 from .topics import (
     MQTT_SUBSCRIPTION_TOPICS,
@@ -24,6 +25,30 @@ import redis
 from datetime import datetime
 
 from alerts.models import AlertType, Alert
+
+
+def _physical_manual_executions():
+    from django.db.models import Subquery, BigIntegerField
+    from django.db.models.functions import Cast
+    from django.db.models.fields.json import KeyTextTransform
+    from treatment_process.models import StageBatchEventLog
+
+    ids = (
+        StageBatchEventLog.objects.filter(
+            reason="COMMAND_ACK_TIMING",
+            event="BACKEND_COMMAND_TIMING_ON",
+            parsed_payload__timing__manual_execution_saved=True,
+        )
+        .annotate(
+            execution_pk=Cast(
+                KeyTextTransform("manual_execution_id", "parsed_payload"),
+                BigIntegerField(),
+            )
+        )
+        .values("execution_pk")
+    )
+    return EquipmentManualExecution.objects.exclude(pk__in=Subquery(ids))
+
 
 logger = logging.getLogger(__name__)
 
@@ -70,29 +95,24 @@ class MQTTService:
         # Set the main message handler
         self.subscriber.set_message_handler(self.handle_device_message)
 
-        # Subscribe to all configured topics at startup
-        for topic in MQTT_SUBSCRIPTION_TOPICS:
+        # Register each subscription once, before connecting.
+        for topic in dict.fromkeys(
+            [*MQTT_SUBSCRIPTION_TOPICS, DEVICE_STATUS, "aquapod/test/+/completion"]
+        ):
             self.subscriber.subscribe(topic, qos=1)
 
     def start(self):
-        """Start the MQTT service (connect + subscribe)."""
+        """Start the MQTT service."""
         if self._started:
             logger.warning("MQTT service is already running.")
             return
-
-        # Connect to MQTT broker
         self.client.connect()
 
-        # Make sure we subscribe to all required topics
-        subscribed_topics = set(MQTT_SUBSCRIPTION_TOPICS)
-        subscribed_topics.add(DEVICE_STATUS)
-        subscribed_topics.add("aquapod/test/+/completion")
-
-        for topic in subscribed_topics:
-            self.subscriber.subscribe(topic, qos=1)
-
         self._started = True
-        logger.info("MQTT service started successfully.")
+        logger.info(
+            "MQTT service started successfully. ACK protocol: boolean-v2 | Source: %s",
+            __file__,
+        )
 
     def stop(self):
         """Stop the MQTT service and disconnect from broker."""
@@ -108,7 +128,7 @@ class MQTTService:
     # ------------------------------------------------------------------
 
     @measure_execution
-    def handle_ack_message(self, topic, payload, controller_id):
+    def handle_ack_message(self, topic, payload, controller_id, received_at=None):
 
         from django.core.cache import cache
 
@@ -119,9 +139,14 @@ class MQTTService:
                 topic,
                 payload,
                 controller_id,
+                received_at=received_at,
             )
 
-        received_at = timezone.now()
+        if topic_parts != ["aquapod", "test", controller_id, "ack"]:
+            logger.warning("ACK topic mismatch | Topic: %s", topic)
+            return
+
+        received_at = received_at or timezone.now()
 
         try:
             data = json.loads(payload) if isinstance(payload, (str, bytes)) else payload
@@ -188,7 +213,24 @@ class MQTTService:
             "ALREADY_IN_STATE",
         }
 
-        ack_accepted = ack_status in accepted_statuses
+        # New firmware sends a boolean; legacy firmware sends status.
+        if "accepted" in data:
+            ack_accepted = data["accepted"] is True and (
+                not ack_status or ack_status in accepted_statuses
+            )
+        else:
+            ack_accepted = ack_status in accepted_statuses
+
+        logger.info(
+            "ACK protocol boolean-v2 | Controller: %s | Command: %s | Raw accepted: %r | Normalized accepted: %s",
+            controller_id,
+            command,
+            data.get("accepted"),
+            ack_accepted,
+        )
+
+        if not ack_status or not ack_accepted:
+            ack_status = "ACCEPTED" if ack_accepted else "REJECTED"
 
         if not command and event in {
             "ENABLE",
@@ -210,7 +252,9 @@ class MQTTService:
 
         clock_difference_seconds = None
 
-        if device_timestamp is not None:
+        if device_timestamp not in (None, 0, "0", "") and not isinstance(
+            device_timestamp, bool
+        ):
 
             try:
                 controller_datetime = datetime.fromtimestamp(
@@ -283,9 +327,22 @@ class MQTTService:
                         .first()
                     )
 
+                ack_equipment_id = None
+                if is_asset_ack:
+                    ack_equipment_id = (
+                        StageEquipmentConfig.objects.filter(
+                            stage=stage,
+                            equipment__code__iexact=asset_id,
+                            is_active=True,
+                        )
+                        .values_list("equipment_id", flat=True)
+                        .first()
+                    )
+
                 event_log = StageBatchEventLog.objects.create(
                     stage_batch=batch,
                     stage=stage,
+                    equipment_id=ack_equipment_id,
                     controller_id=controller_id,
                     device_id=device_id,
                     topic=topic,
@@ -301,6 +358,8 @@ class MQTTService:
                 if is_asset_ack:
 
                     ack_data = {
+                        "topic": topic,
+                        "timestamp_source": "DJANGO_SERVER",
                         "controller_id": controller_id,
                         "stage_id": stage.id,
                         "asset_id": asset_id,
@@ -308,7 +367,11 @@ class MQTTService:
                         "status": ack_status,
                         "reason": reason,
                         "timestamp": received_at.timestamp(),
-                        "controller_timestamp": device_timestamp,
+                        "controller_timestamp": (
+                            controller_datetime.timestamp()
+                            if controller_datetime
+                            else None
+                        ),
                         "controller_datetime": (
                             controller_datetime.isoformat()
                             if controller_datetime
@@ -333,7 +396,7 @@ class MQTTService:
                             cache.set(
                                 cache_key,
                                 ack_data,
-                                timeout=30,
+                                timeout=3,
                             )
 
                             if command == "ENABLE" and ack_accepted:
@@ -342,7 +405,7 @@ class MQTTService:
                                 cache.set(
                                     legacy_key,
                                     ack_status,
-                                    timeout=15,
+                                    timeout=3,
                                 )
 
                             if ack_accepted:
@@ -496,7 +559,9 @@ class MQTTService:
             )
 
     @measure_execution
-    def handle_completion_message(self, topic, payload, controller_id):
+    def handle_completion_message(
+        self, topic, payload, controller_id, received_at=None
+    ):
 
         import json
         from django.core.cache import cache
@@ -515,7 +580,7 @@ class MQTTService:
             StageBatchEventLog,
         )
 
-        received_at = timezone.now()
+        received_at = received_at or timezone.now()
 
         try:
             data = json.loads(payload) if isinstance(payload, (str, bytes)) else payload
@@ -612,6 +677,29 @@ class MQTTService:
                     )
                     return
 
+                # QoS 1 may redeliver the same unresolved completion. Limit
+                # deduplication to a short window: uptime values can repeat after reboot.
+                from datetime import timedelta
+
+                if StageBatchEventLog.objects.filter(
+                    stage=stage,
+                    equipment=equipment,
+                    controller_id__iexact=controller_id,
+                    device_id__iexact=asset_id,
+                    message_type="COMPLETION",
+                    event=event,
+                    parsed_payload=data,
+                    reason__in=[
+                        "RECONCILIATION_REQUIRED",
+                        "EXECUTION_RECONCILIATION_REQUIRED",
+                    ],
+                    received_at__gte=received_at - timedelta(seconds=2),
+                ).exists():
+                    logger.info(
+                        "Duplicate unresolved completion ignored | Asset: %s", asset_id
+                    )
+                    return
+
                 event_log = StageBatchEventLog.objects.create(
                     stage=stage,
                     equipment=equipment,
@@ -620,7 +708,7 @@ class MQTTService:
                     topic=topic,
                     message_type="COMPLETION",
                     event=event,
-                    reason="RECONCILIATION_REQUIRED",
+                    reason="EXECUTION_RECONCILIATION_REQUIRED",
                     raw_payload=(
                         payload.decode("utf-8")
                         if isinstance(payload, bytes)
@@ -730,7 +818,8 @@ class MQTTService:
                 if manual_execution_id:
 
                     manual_execution = (
-                        EquipmentManualExecution.objects.select_for_update()
+                        _physical_manual_executions()
+                        .select_for_update()
                         .filter(
                             id=manual_execution_id,
                             equipment=equipment,
@@ -760,9 +849,21 @@ class MQTTService:
                     if not batch_execution:
                         return
 
+                # Completion is not independent physical feedback. Do not close
+                # a running execution from completion alone.
+                if not physical_off:
+                    logger.warning(
+                        "COMPLETION awaiting verified OFF | Asset: %s | Event ID: %s",
+                        asset_id,
+                        event_log.id,
+                    )
+                    return
+
                 if manual_execution:
 
                     if manual_execution.started_at > received_at:
+                        return
+                    if completed_ts < manual_execution.started_at.timestamp():
                         return
                     if manual_execution.ended_at is None:
                         manual_execution.ended_at = received_at
@@ -780,6 +881,11 @@ class MQTTService:
 
                 if batch_execution:
 
+                    if (
+                        not batch_execution.started_at
+                        or completed_ts < batch_execution.started_at.timestamp()
+                    ):
+                        return
                     batch_execution.completed_at = received_at
 
                     batch_execution.end_event = event
@@ -816,12 +922,16 @@ class MQTTService:
                     and manual_execution
                     and pending_off.get("log_id") == manual_execution.id
                 ):
-                    newer = EquipmentManualExecution.objects.filter(
-                        stage=stage,
-                        equipment=equipment,
-                        action="ON",
-                        started_at__gt=manual_execution.started_at,
-                    ).exists()
+                    newer = (
+                        _physical_manual_executions()
+                        .filter(
+                            stage=stage,
+                            equipment=equipment,
+                            action="ON",
+                            started_at__gt=manual_execution.started_at,
+                        )
+                        .exists()
+                    )
                     active_batch = StageBatch.objects.filter(
                         stage=stage, status__in=["SENT", "PENDING", "RUNNING"]
                     ).exists()
@@ -891,7 +1001,7 @@ class MQTTService:
         Heartbeats are not stored individually in the database.
         """
         try:
-            data = json.loads(payload) if isinstance(payload, str) else payload
+            data = json.loads(payload) if isinstance(payload, (str, bytes)) else payload
 
             if not isinstance(data, dict):
                 logger.warning(
@@ -951,11 +1061,8 @@ class MQTTService:
                 ).update(controller_status="ONLINE")
 
                 # Activate eligible equipment configurations
-                updated_configs = StageEquipmentConfig.objects.filter(
-                    stage_id=stage.pk,
-                    is_active=True,
-                    status="INACTIVE",
-                ).update(status="ACTIVE")
+                # Connectivity alone cannot establish equipment readiness.
+                updated_configs = 0
 
                 logger.info(
                     "CONTROLLER ONLINE | Stage: %s | Activated Configurations: %s",
@@ -979,10 +1086,146 @@ class MQTTService:
     # STATUS Handler
     # ------------------------------------------------------------------
 
-    @measure_execution
-    def handle_status_message(self, topic, payload, controller_id):
+    def _store_unverified_status(
+        self, topic, data, controller_id, event, device_id, reason
+    ):
+        """Keep reported telemetry separate from verified physical state."""
+        try:
+            stage = TreatmentStage.objects.filter(
+                controller_id__iexact=controller_id, is_active=True
+            ).first()
+            if not stage:
+                return
+            mapping = (
+                StageEquipmentConfig.objects.filter(
+                    stage=stage, equipment__code__iexact=device_id, is_active=True
+                ).first()
+                if device_id
+                else None
+            )
+            StageBatchEventLog.objects.create(
+                stage=stage,
+                equipment_id=mapping.equipment_id if mapping else None,
+                controller_id=controller_id,
+                device_id=device_id,
+                topic=topic,
+                message_type="STATUS",
+                event=event,
+                state=data.get("state"),
+                reason=reason,
+                raw_payload=json.dumps(data),
+                parsed_payload=data,
+            )
+            logger.warning(
+                "STATUS UNVERIFIED | Controller: %s | Asset: %s | Reason: %s",
+                controller_id,
+                device_id,
+                reason,
+            )
+        except Exception:
+            logger.exception("Failed to store unverified STATUS")
 
-        status_received_at = timezone.now()
+    def _store_server_received_telemetry(self, data, controller_id, event, received_at):
+        """Record reported state using Django time, never as verified feedback."""
+        from django.core.cache import cache
+
+        stage = TreatmentStage.objects.filter(
+            controller_id__iexact=controller_id, is_active=True
+        ).first()
+        if not stage:
+            logger.warning(
+                "TELEMETRY SKIPPED | No active stage | Controller: %s", controller_id
+            )
+            return
+        assets = data.get("assets") if event == "SYSTEM_STATUS" else [data]
+        if not isinstance(assets, list):
+            return
+        for asset in assets:
+            if not isinstance(asset, dict):
+                continue
+            asset_id = str(
+                asset.get("asset_id") or asset.get("device_id") or ""
+            ).strip()
+            if not asset_id:
+                continue
+            config = StageEquipmentConfig.objects.filter(
+                stage=stage, equipment__code__iexact=asset_id, is_active=True
+            ).first()
+            if not config:
+                # Registered stage membership permits reported telemetry only.
+                # Never create or activate configurations from MQTT messages.
+                equipment_ids = list(
+                    stage.equipments.filter(
+                        code__iexact=asset_id, is_active=True, user_id=stage.user_id
+                    ).values_list("pk", flat=True)[:2]
+                )
+                if len(equipment_ids) != 1:
+                    logger.warning(
+                        "TELEMETRY SKIPPED | Mapping count: %s | Controller: %s | Asset: %s",
+                        len(equipment_ids),
+                        controller_id,
+                        asset_id,
+                    )
+                    continue
+                if (
+                    TreatmentStage.objects.filter(
+                        controller_id__iexact=controller_id
+                    ).count()
+                    != 1
+                ):
+                    logger.warning(
+                        "TELEMETRY SKIPPED | Ambiguous controller: %s", controller_id
+                    )
+                    continue
+                config = StageEquipmentConfig.objects.filter(
+                    stage=stage, equipment_id=equipment_ids[0]
+                ).first()
+            key = (
+                f"mqtt_reported_state:{controller_id.casefold()}:{asset_id.casefold()}"
+            )
+            state = str(asset.get("state") or "").strip().upper()
+            output = str(asset.get("pump") or asset.get("motor") or "").strip().upper()
+            contactor = str(asset.get("contactor") or "").strip().upper()
+            reported_output_state = None
+            if output == contactor == "ON" and state in {"ON", "RUNNING"}:
+                reported_output_state = "ON"
+            elif output == contactor == "OFF" and state in {"OFF", "IDLE", "STOPPED"}:
+                reported_output_state = "OFF"
+            cache.set(
+                key,
+                {
+                    "controller_id": controller_id,
+                    "asset_id": asset_id,
+                    "config_id": config.id if config else None,
+                    "event": event,
+                    "received_at": received_at.isoformat(),
+                    "received_timestamp": received_at.timestamp(),
+                    "timestamp_source": "DJANGO_SERVER_RECEIPT",
+                    "reported_state": asset.get("state"),
+                    "reported_output_state": reported_output_state,
+                    "device_timestamp": data.get("timestamp"),
+                    "feedback_valid": asset.get("feedback_valid"),
+                    "pump": asset.get("pump"),
+                    "motor": asset.get("motor"),
+                    "valve": asset.get("valve"),
+                    "contactor": asset.get("contactor"),
+                    "physical_state_confirmed": False,
+                    "payload": asset,
+                },
+                timeout=15,
+            )
+            logger.info(
+                "REPORTED TELEMETRY CACHED | Controller: %s | Asset: %s | Key: %s | Config: %s",
+                controller_id,
+                asset_id,
+                cache.make_key(key),
+                config.id if config else None,
+            )
+
+    @measure_execution
+    def handle_status_message(self, topic, payload, controller_id, received_at=None):
+
+        status_received_at = received_at or timezone.now()
 
         from django.core.cache import cache
         from django.utils.dateparse import parse_datetime
@@ -1052,11 +1295,20 @@ class MQTTService:
         # 4. GET DEVICE TIMESTAMP
         # =====================================================
 
+        # Server receipt telemetry is independent of the firmware clock.
+        try:
+            self._store_server_received_telemetry(
+                data, controller_id, event, status_received_at
+            )
+        except Exception:
+            logger.exception("Failed to cache reported STATUS telemetry")
+
+        # Keep independent freshness checks for physical state and restart safety.
         device_datetime = None
 
         timestamp = data.get("timestamp")
 
-        if timestamp is not None:
+        if timestamp not in (None, 0, "0", "") and not isinstance(timestamp, bool):
 
             try:
 
@@ -1102,30 +1354,29 @@ class MQTTService:
                     data.get("time"),
                 )
 
-        if device_datetime is None:
-
-            logger.warning(
-                "STATUS ignored: missing valid timestamp | " "Controller: %s",
+        # Clockless telemetry is already cached above using the server receipt.
+        # Never substitute receipt time for independent device freshness.
+        clockless = device_datetime is None or data.get("rtc_valid") is False
+        if clockless:
+            self._store_unverified_status(
+                topic,
+                data,
                 controller_id,
+                event,
+                device_id,
+                "REPORTED_STATUS_SERVER_TIME_UNVERIFIED",
             )
-
             return
-
-        # =====================================================
-        # 5. VALIDATE TIMESTAMP FRESHNESS
-        # =====================================================
-
         age = (status_received_at - device_datetime).total_seconds()
-
         if not -5 <= age <= 30:
-
-            logger.warning(
-                "STATUS timestamp outside freshness window | "
-                "Controller: %s | Age: %.2f seconds",
+            self._store_unverified_status(
+                topic,
+                data,
                 controller_id,
-                age,
+                event,
+                device_id,
+                "STALE_DEVICE_TIMESTAMP",
             )
-
             return
 
         received_time = timezone.localtime(status_received_at).time()
@@ -1256,6 +1507,8 @@ class MQTTService:
                 # =============================================
 
                 transitions = []
+                if clockless and batch is not None:
+                    return
 
                 # =============================================
                 # 11. HANDLE SYSTEM_STATUS
@@ -1365,6 +1618,12 @@ class MQTTService:
 
                             operation = "VALVE"
 
+                            if asset.get("feedback_valid") is False:
+                                logger.warning(
+                                    "INVALID VALVE FEEDBACK | Asset: %s", asset_id
+                                )
+                                continue
+
                             if asset_state in {"ON", "OPEN"}:
 
                                 new_state = "ON"
@@ -1408,6 +1667,45 @@ class MQTTService:
                 # 12. HANDLE LEGACY EQUIPMENT EVENTS
                 # =============================================
 
+                elif event in {"ASSET_STATUS", "MOTOR_STATUS"} and equipment:
+                    # Only explicit, timestamped physical feedback is authoritative.
+                    state = str(data.get("state") or "").upper()
+                    pump = (
+                        str(data.get("pump") or data.get("motor") or "").strip().upper()
+                    )
+                    contactor = str(data.get("contactor") or "").upper()
+                    if (
+                        data.get("feedback_valid") is True
+                        and pump in {"ON", "OFF"}
+                        and contactor == pump
+                        and (
+                            "contactor_active" not in data
+                            or data["contactor_active"] is (pump == "ON")
+                        )
+                        and state
+                        in (
+                            {"ON", "RUNNING"}
+                            if pump == "ON"
+                            else {"OFF", "IDLE", "STOPPED"}
+                        )
+                    ):
+                        transitions.append(
+                            {
+                                "equipment": equipment,
+                                "operation": "PUMP",
+                                "new_state": pump,
+                                "event": (
+                                    "PUMP_STARTED" if pump == "ON" else "PUMP_STOPPED"
+                                ),
+                            }
+                        )
+                    else:
+                        logger.info(
+                            "ASSET TELEMETRY ONLY | Asset: %s | Event: %s",
+                            device_id,
+                            event,
+                        )
+
                 elif event in event_mapping:
 
                     transition = event_mapping[event]
@@ -1440,7 +1738,18 @@ class MQTTService:
                             logger.warning(
                                 "LEGACY PUMP FEEDBACK NOT VERIFIED | %s", device_id
                             )
-                        elif reported_state == transition["expected_state"]:
+                        elif (
+                            transition["operation"] == "VALVE"
+                            and data.get("feedback_valid") is False
+                        ):
+                            logger.warning(
+                                "INVALID LEGACY VALVE FEEDBACK | %s", device_id
+                            )
+                        elif reported_state == transition["expected_state"] or (
+                            transition["operation"] == "VALVE"
+                            and reported_state
+                            == ("OPEN" if transition["new_state"] == "ON" else "CLOSED")
+                        ):
 
                             transitions.append(
                                 {
@@ -1549,6 +1858,7 @@ class MQTTService:
                             "CACHE READ FAILED | Asset: %s",
                             asset_code,
                         )
+                        continue
 
                     # =========================================
                     # 15. CHECK STALE STATUS
@@ -1641,7 +1951,16 @@ class MQTTService:
                                 == asset_code
                             ):
                                 ack_received = parse_datetime(ack["received_at"])
-                                ack_device = float(ack["controller_timestamp"])
+                                ack_device = (
+                                    None
+                                    if clockless
+                                    else ack.get("controller_timestamp")
+                                )
+                                ack_device = (
+                                    float(ack_device)
+                                    if ack_device is not None
+                                    else None
+                                )
                             elif record.get("command_status") == "ACKNOWLEDGED":
                                 ack_received = parse_datetime(record["ack_received_at"])
                                 ack_event = StageBatchEventLog.objects.filter(
@@ -1656,19 +1975,48 @@ class MQTTService:
                                 ):
                                     return False
                                 original_ack = ack_event.parsed_payload
-                                if str(
-                                    original_ack.get("command")
-                                    or original_ack.get("acked_command")
-                                    or ""
-                                ).upper() != command or str(
-                                    original_ack.get("status") or ""
-                                ).upper() not in {
+                                original_command = (
+                                    str(
+                                        original_ack.get("command")
+                                        or original_ack.get("acked_command")
+                                        or ""
+                                    )
+                                    .strip()
+                                    .upper()
+                                )
+                                original_status = (
+                                    str(original_ack.get("status") or "")
+                                    .strip()
+                                    .upper()
+                                )
+                                accepted_statuses = {
                                     "SUCCESS",
                                     "ACCEPTED",
                                     "ALREADY_IN_STATE",
-                                }:
+                                }
+                                if "accepted" in original_ack:
+                                    original_accepted = original_ack[
+                                        "accepted"
+                                    ] is True and (
+                                        not original_status
+                                        or original_status in accepted_statuses
+                                    )
+                                else:
+                                    original_accepted = (
+                                        original_status in accepted_statuses
+                                    )
+                                if original_command != command or not original_accepted:
                                     return False
-                                ack_device = float(original_ack["timestamp"])
+                                ack_device = (
+                                    None
+                                    if clockless
+                                    else (original_ack.get("timestamp") or None)
+                                )
+                                ack_device = (
+                                    float(ack_device)
+                                    if ack_device is not None
+                                    else None
+                                )
                             else:
                                 return False
                             return (
@@ -1677,22 +2025,32 @@ class MQTTService:
                                 and ack_received is not None
                                 and timezone.is_aware(ack_received)
                                 and sent <= ack_received <= status_received_at
-                                and device_datetime.timestamp() >= ack_device
-                                and device_datetime.timestamp() >= sent.timestamp() - 5
+                                and (ack_received - sent).total_seconds() <= 2
+                                and (
+                                    clockless
+                                    or (
+                                        (
+                                            ack_device is None
+                                            or device_datetime.timestamp() >= ack_device
+                                        )
+                                        and device_datetime.timestamp()
+                                        >= sent.timestamp() - 5
+                                    )
+                                )
                             )
                         except (KeyError, TypeError, ValueError, OverflowError):
                             return False
 
-                    manual_pending = operation == "PUMP" and matches_pending(
+                    manual_pending = operation in {"PUMP", "VALVE"} and matches_pending(
                         pending_on, "ON"
                     )
                     on_confirmed = manual_pending and confirmed(
                         pending_on, "ON", on_ack
                     )
-                    off_confirmed = operation == "PUMP" and confirmed(
+                    off_confirmed = operation in {"PUMP", "VALVE"} and confirmed(
                         pending_off, "OFF", off_ack
                     )
-                    if operation == "PUMP" and (pending_on or pending_off):
+                    if operation in {"PUMP", "VALVE"} and (pending_on or pending_off):
                         logger.info(
                             "COMMAND CONFIRMATION | Asset: %s | State: %s | ON: %s | OFF: %s | Server receipt: %s",
                             asset_code,
@@ -1701,6 +2059,37 @@ class MQTTService:
                             off_confirmed,
                             status_received_at,
                         )
+                    if clockless:
+                        # Never use receipt ordering alone as proof of physical feedback.
+                        feedback = [
+                            a
+                            for a in (
+                                data.get("assets", [])
+                                if event == "SYSTEM_STATUS"
+                                else [data]
+                            )
+                            if isinstance(a, dict)
+                            and str(
+                                a.get("asset_id") or a.get("device_id") or ""
+                            ).casefold()
+                            == asset_code
+                        ]
+                        if (
+                            len(feedback) != 1
+                            or feedback[0].get("feedback_valid") is not True
+                        ):
+                            continue
+                        if not (on_confirmed if new_state == "ON" else off_confirmed):
+                            continue
+                        if StageBatchEventLog.objects.filter(
+                            stage=stage,
+                            equipment=current_equipment,
+                            reason__in=[
+                                "RECONCILIATION_REQUIRED",
+                                "EXECUTION_RECONCILIATION_REQUIRED",
+                            ],
+                        ).exists():
+                            continue
                     finalize = []
 
                     # =========================================
@@ -1708,7 +2097,8 @@ class MQTTService:
                     # =========================================
 
                     manual_executions = list(
-                        EquipmentManualExecution.objects.select_for_update()
+                        _physical_manual_executions()
+                        .select_for_update()
                         .filter(
                             stage=stage,
                             equipment=current_equipment,
@@ -1825,7 +2215,12 @@ class MQTTService:
                         # AUTOMATIC BATCH EXECUTION
                         # -------------------------------------
 
-                        elif batch and not manual_pending and previous_state != "ON":
+                        elif (
+                            batch
+                            and batch.status in {"PENDING", "RUNNING"}
+                            and not manual_pending
+                            and previous_state != "ON"
+                        ):
 
                             existing_execution = (
                                 StageBatchEquipmentExecution.objects.select_for_update()
@@ -1899,7 +2294,7 @@ class MQTTService:
 
                                 continue
 
-                            if status_received_at < manual_execution.started_at:
+                            if device_datetime < manual_execution.started_at:
 
                                 logger.warning(
                                     "STALE OFF STATUS IGNORED | "
@@ -1964,7 +2359,7 @@ class MQTTService:
                             if (
                                 execution
                                 and execution.started_at
-                                and status_received_at >= execution.started_at
+                                and device_datetime >= execution.started_at
                             ):
 
                                 execution.end_event = transition_event
@@ -2010,12 +2405,16 @@ class MQTTService:
                         # CHECK REMAINING OPEN EXECUTIONS
                         # -------------------------------------
 
-                        unfinished_manual = EquipmentManualExecution.objects.filter(
-                            stage=stage,
-                            equipment=current_equipment,
-                            action="ON",
-                            ended_at__isnull=True,
-                        ).exists()
+                        unfinished_manual = (
+                            _physical_manual_executions()
+                            .filter(
+                                stage=stage,
+                                equipment=current_equipment,
+                                action="ON",
+                                ended_at__isnull=True,
+                            )
+                            .exists()
+                        )
 
                         unfinished_batch = False
 
@@ -2086,6 +2485,110 @@ class MQTTService:
                         ):
                             finalize.append((pending_on_key, pending_on["request_id"]))
 
+                    unresolved_commands = StageBatchEventLog.objects.filter(
+                        stage=stage,
+                        equipment=current_equipment,
+                        message_type="ACK",
+                        event__in=[
+                            "OFF_ACK_TIMEOUT",
+                            "OFF_REJECTED",
+                            "ON_ACK_TIMEOUT",
+                            "ON_REJECTED",
+                        ],
+                        reason="RECONCILIATION_REQUIRED",
+                    ).exists()
+                    if unresolved_commands:
+                        logger.info(
+                            "ASSET RECONCILIATION CHECK | Asset: %s | Event: %s | State: %s | Controller state: %r | Ready: %r | Fault: %r | Completion pending: %r | Locked: %r | Pending ON: %s | Pending OFF: %s | Active batch: %s",
+                            asset_code,
+                            event,
+                            new_state,
+                            data.get("controller_state"),
+                            data.get("system_ready"),
+                            data.get("fault_active"),
+                            data.get("completion_pending"),
+                            data.get("configuration_locked"),
+                            bool(pending_on),
+                            bool(pending_off),
+                            bool(batch),
+                        )
+
+                    # Resolve archived commands only from a fresh, explicit safe snapshot.
+                    # Never infer physical OFF from an ACK, heartbeat or cache expiry.
+                    if (
+                        not clockless
+                        and event in {"SYSTEM_STATUS", "ASSET_STATUS", "MOTOR_STATUS"}
+                        and new_state == "OFF"
+                        and config.current_state == "OFF"
+                        and stage.is_active
+                        and batch is None
+                        and data.get("controller_state") in {"READY", "IDLE"}
+                        and data.get("system_ready") is True
+                        and data.get("fault_active") is False
+                        and data.get("completion_pending") is False
+                        and data.get("configuration_locked") is False
+                        and not pending_on
+                        and not pending_off
+                    ):
+                        feedback = [
+                            a
+                            for a in (
+                                data.get("assets", [])
+                                if event == "SYSTEM_STATUS"
+                                else [data]
+                            )
+                            if isinstance(a, dict)
+                            and str(a.get("asset_id", "")).casefold() == asset_code
+                        ]
+                        if (
+                            len(feedback) == 1
+                            and feedback[0].get("feedback_valid") is True
+                            and feedback[0].get("fault_active") is False
+                            and feedback[0].get("completion_pending") is False
+                            and (
+                                event == "SYSTEM_STATUS"
+                                or (
+                                    feedback[0].get("start_delay_cleared") is True
+                                    and feedback[0].get("delay_remaining_ms") == 0
+                                )
+                            )
+                            and not _physical_manual_executions()
+                            .filter(
+                                stage=stage,
+                                equipment=current_equipment,
+                                action="ON",
+                                ended_at__isnull=True,
+                            )
+                            .exists()
+                            and not StageBatchEquipmentExecution.objects.filter(
+                                stage_batch__stage=stage,
+                                equipment=current_equipment,
+                                status="RUNNING",
+                            ).exists()
+                        ):
+                            resolved = StageBatchEventLog.objects.filter(
+                                stage=stage,
+                                equipment=current_equipment,
+                                controller_id__iexact=controller_id,
+                                device_id__iexact=asset_code,
+                                message_type="ACK",
+                                event__in=[
+                                    "OFF_ACK_TIMEOUT",
+                                    "OFF_REJECTED",
+                                    "ON_ACK_TIMEOUT",
+                                    "ON_REJECTED",
+                                ],
+                                reason="RECONCILIATION_REQUIRED",
+                                received_at__lt=device_datetime,
+                            ).update(reason="PHYSICAL_OFF_RECONCILED")
+                            if resolved:
+                                logger.info(
+                                    "ASSET RECONCILED | Asset: %s | Records: %s | STATUS ID: %s",
+                                    asset_code,
+                                    resolved,
+                                    event_log.id,
+                                )
+
                     def finalize_pending(records=tuple(finalize), config_id=config.id):
                         if not records:
                             return
@@ -2130,7 +2633,7 @@ class MQTTService:
                                     "timestamp": timestamp,
                                     "state": state,
                                 },
-                                timeout=86400,
+                                timeout=3,
                             )
 
                         except Exception:
@@ -2140,7 +2643,12 @@ class MQTTService:
                                 key,
                             )
 
-                    transaction.on_commit(store_state_timestamp)
+                    if not clockless:
+                        transaction.on_commit(store_state_timestamp)
+                    else:
+                        transaction.on_commit(
+                            lambda key=state_timestamp_key: cache.delete(key)
+                        )
                     transaction.on_commit(finalize_pending)
 
                 # =============================================
@@ -2246,7 +2754,7 @@ class MQTTService:
     def handle_power_message(self, topic, payload, controller_id):
 
         try:
-            data = json.loads(payload) if isinstance(payload, str) else payload
+            data = json.loads(payload) if isinstance(payload, (str, bytes)) else payload
         except (json.JSONDecodeError, TypeError):
             logger.exception("Invalid POWER JSON from %s", controller_id)
             return
@@ -2507,7 +3015,7 @@ class MQTTService:
     def handle_alert_message(self, topic, payload, controller_id):
 
         try:
-            data = json.loads(payload) if isinstance(payload, str) else payload
+            data = json.loads(payload) if isinstance(payload, (str, bytes)) else payload
         except (json.JSONDecodeError, TypeError):
             logger.exception("Invalid ALERT JSON from %s", controller_id)
             return
@@ -2682,13 +3190,28 @@ class MQTTService:
     # ------------------------------------------------------------------
     def handle_device_message(self, message):
 
+        received_at = getattr(message, "received_at", None) or timezone.now()
         topic = message.topic
         payload = self.subscriber.decode_message(message)
 
         topic_parts = topic.split("/")
 
-        if len(topic_parts) < 4 or topic_parts[0:2] != ["aquapod", "test"]:
+        if (
+            len(topic_parts) != 4
+            or not topic_parts[2]
+            or topic_parts[0:2] != ["aquapod", "test"]
+        ):
             logger.warning("Unknown MQTT topic received: %s", topic)
+            return
+
+        if getattr(message, "retain", False) and topic_parts[3].lower() in {
+            "ack",
+            "status",
+            "completion",
+            "heartbeat",
+            "power",
+        }:
+            logger.warning("Retained control telemetry ignored | Topic: %s", topic)
             return
 
         controller_id = topic_parts[2]
@@ -2745,6 +3268,7 @@ class MQTTService:
                 topic=topic,
                 payload=payload,
                 controller_id=controller_id,
+                received_at=received_at,
             )
 
         # =====================================================
@@ -2757,6 +3281,7 @@ class MQTTService:
                 topic=topic,
                 payload=payload,
                 controller_id=controller_id,
+                received_at=received_at,
             )
 
             logger.info(
@@ -2774,6 +3299,7 @@ class MQTTService:
                 topic=topic,
                 payload=payload,
                 controller_id=controller_id,
+                received_at=received_at,
             )
 
             logger.info(

@@ -244,3 +244,10 @@ MQTT_CLIENT_ID = config(
     "MQTT_CLIENT_ID",
     default="AQUAPOD_DJANGO_01",
 )
+
+
+# ==========================================================
+# MQTT MANUAL EXECUTION ACK HISTORY
+# ==========================================================
+
+MQTT_ACK_MANUAL_HISTORY_TEST = True

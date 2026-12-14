@@ -47,3 +47,4 @@ media/
 staticfiles/
 *.sqlite3
 __pycache__/
+stage_batch_event_log_backup.json

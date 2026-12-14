@@ -1,23 +1,43 @@
+
+import json
 import logging
 import threading
 
+from dataclasses import dataclass
+from datetime import datetime
+
 import paho.mqtt.client as mqtt
+
 from django.conf import settings
+from django.utils import timezone
+
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class ReceivedMessage:
+    original: object
+    received_at: datetime
+
+    def __getattr__(self, name):
+        return getattr(self.original, name)
 
 
 class MQTTClient:
 
     def __init__(self):
+
         self.client = mqtt.Client(
             client_id=settings.MQTT_CLIENT_ID,
             callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
+            protocol=mqtt.MQTTv311,
+            clean_session=True,
         )
 
         self.client.username_pw_set(
-            username=settings.MQTT_USER,
-            password=settings.MQTT_PASSWORD,
+            settings.MQTT_USER,
+            settings.MQTT_PASSWORD,
         )
 
         self.client.on_connect = self._on_connect
@@ -32,120 +52,311 @@ class MQTTClient:
 
         self._loop_started = False
         self._subscriptions = {}
+        self._requested = {}
+        self._pending = {}
+
         self._message_callback = None
+
         self._lock = threading.RLock()
+        self._lifecycle_lock = threading.Lock()
+        self._print_lock = threading.Lock()
 
-    def connect(self):
-        with self._lock:
-            if self._loop_started:
-                print("MQTT LOOP ALREADY RUNNING", flush=True)
-                return
+    # =====================================================
+    #               FORMAT MQTT PAYLOAD
+    # =====================================================
 
-            print(
-                f"MQTT CONNECTING: {settings.MQTT_BROKER}:" f"{settings.MQTT_PORT}",
-                flush=True,
+    @staticmethod
+    def _format_payload(payload):
+
+        if isinstance(payload, (bytes, bytearray)):
+            payload = payload.decode(
+                "utf-8",
+                errors="backslashreplace",
             )
 
-            try:
-                self.client.connect(
-                    host=settings.MQTT_BROKER,
-                    port=settings.MQTT_PORT,
-                    keepalive=60,
-                )
+        if not isinstance(payload, str):
+            payload = str(payload)
 
+        try:
+            parsed_payload = json.loads(payload)
+
+            return json.dumps(
+                parsed_payload,
+                indent=4,
+                ensure_ascii=False,
+            )
+
+        except (ValueError, TypeError):
+            return payload
+
+    # =====================================================
+    #               PRINT MQTT MESSAGE
+    # =====================================================
+
+    def _print_message(
+        self,
+        direction,
+        topic,
+        payload,
+        timestamp,
+        qos=None,
+        retain=False,
+        mid=None,
+        dup=None,
+    ):
+
+        try:
+
+            formatted_payload = self._format_payload(
+                payload
+            )
+
+            topic_type = topic.rsplit("/", 1)[-1].upper()
+
+            server_time = timezone.localtime(
+                timestamp
+            ).isoformat(timespec="milliseconds")
+
+            lines = [
+                "",
+                "=" * 80,
+                f"MQTT {direction}",
+                "=" * 80,
+                f"Message Type : {topic_type}",
+                f"Server Time  : {server_time}",
+                f"UTC Time     : {timestamp.isoformat()}",
+                f"Topic        : {topic}",
+                f"QoS          : {qos}",
+                f"Retained     : {retain}",
+                f"Message ID   : {mid}",
+                f"Duplicate    : {dup}",
+                "-" * 80,
+                "PAYLOAD:",
+                formatted_payload,
+                "=" * 80,
+                "",
+            ]
+
+            with self._print_lock:
                 print(
-                    "MQTT BROKER CONNECTION ESTABLISHED. " "Starting network loop...",
+                    "\n".join(lines),
                     flush=True,
                 )
 
-                self.client.loop_start()
+        except Exception:
+            logger.exception(
+                "Failed to print MQTT message: %s",
+                topic,
+            )
+
+    # =====================================================
+    #               CONNECT MQTT
+    # =====================================================
+
+    def connect(self):
+
+        with self._lifecycle_lock:
+
+            if self._loop_started:
+                return
+
+            rc = self.client.connect(
+                settings.MQTT_BROKER,
+                settings.MQTT_PORT,
+                keepalive=60,
+            )
+
+            if rc != mqtt.MQTT_ERR_SUCCESS:
+                raise ConnectionError(
+                    f"MQTT connect failed: {rc}"
+                )
+
+            try:
+
+                rc = self.client.loop_start()
+
+                if rc != mqtt.MQTT_ERR_SUCCESS:
+                    raise RuntimeError(
+                        f"MQTT loop failed: {rc}"
+                    )
+
                 self._loop_started = True
 
-                print("MQTT NETWORK LOOP STARTED", flush=True)
+            except Exception:
 
-            except Exception as exc:
-                print(
-                    f"MQTT CONNECTION ERROR: {exc!r}",
-                    flush=True,
-                )
-                logger.exception("MQTT connection failed.")
+                self.client.disconnect()
                 raise
 
+    # =====================================================
+    #               DISCONNECT MQTT
+    # =====================================================
+
     def disconnect(self):
-        with self._lock:
+
+        with self._lifecycle_lock:
+
             if not self._loop_started:
                 return
 
             try:
-                print("MQTT DISCONNECTING...", flush=True)
+
                 self.client.disconnect()
+
             finally:
+
+                # Never hold the callback lock while
+                # joining the network thread.
+
                 self.client.loop_stop()
+
                 self._loop_started = False
 
-        print("MQTT CLIENT STOPPED", flush=True)
+                with self._lock:
 
-    def publish(self, topic, payload, qos=1, retain=False):
-        if not isinstance(payload, (str, bytes, bytearray)):
-            raise TypeError("MQTT payload must be str, bytes, or bytearray.")
+                    self._requested.clear()
+                    self._pending.clear()
 
-        if not self.client.is_connected():
-            raise ConnectionError("MQTT broker is not connected.")
+    # =====================================================
+    #               PUBLISH MQTT MESSAGE
+    # =====================================================
+
+    def publish(
+        self,
+        topic,
+        payload,
+        qos=1,
+        retain=False,
+    ):
+
+        if (
+            not isinstance(topic, str)
+            or not topic.strip()
+            or "+" in topic
+            or "#" in topic
+        ):
+            raise ValueError("Invalid publish topic")
+
+        if not isinstance(
+            payload,
+            (str, bytes, bytearray),
+        ):
+            raise TypeError("Invalid MQTT payload type")
+
+        if qos not in (0, 1, 2):
+            raise ValueError("Invalid QoS")
+
+        if retain and topic.endswith("/set"):
+            raise ValueError(
+                "Retained equipment commands are prohibited"
+            )
+
+        if not self.is_connected:
+            raise ConnectionError(
+                "MQTT broker is not connected"
+            )
+
+        publish_requested_at = timezone.now()
 
         result = self.client.publish(
-            topic=topic,
-            payload=payload,
+            topic,
+            payload,
             qos=qos,
             retain=retain,
         )
 
         if result.rc != mqtt.MQTT_ERR_SUCCESS:
-            raise RuntimeError(f"MQTT publish failed. Return code: {result.rc}")
+            raise RuntimeError(
+                f"MQTT publish failed: {result.rc}"
+            )
 
-        print(
-            f"MQTT PUBLISH QUEUED | Topic: {topic} | Payload: {payload}",
-            flush=True,
+        # Print every outgoing MQTT command.
+
+        self._print_message(
+            direction="PUBLISH QUEUED",
+            topic=topic,
+            payload=payload,
+            timestamp=publish_requested_at,
+            qos=qos,
+            retain=retain,
+            mid=result.mid,
         )
 
         return result
 
+    # =====================================================
+    #               SUBSCRIBE MQTT TOPIC
+    # =====================================================
+
     def subscribe(self, topic, qos=1):
-        if not isinstance(topic, str) or not topic.strip():
-            raise ValueError("A valid MQTT topic is required.")
 
-        if qos not in (0, 1, 2):
-            raise ValueError("MQTT QoS must be 0, 1, or 2.")
-
-        with self._lock:
-            self._subscriptions[topic] = qos
-
-            if not self.client.is_connected():
-                print(
-                    f"MQTT SUBSCRIPTION SAVED: {topic}",
-                    flush=True,
-                )
-                return None
-
-            result, mid = self.client.subscribe(topic, qos)
-
-        if result != mqtt.MQTT_ERR_SUCCESS:
-            raise RuntimeError(
-                f"MQTT subscription failed for {topic}. " f"Return code: {result}"
+        if (
+            not isinstance(topic, str)
+            or not topic.strip()
+        ):
+            raise ValueError(
+                "Invalid subscription topic"
             )
 
-        print(
-            f"MQTT SUBSCRIBE REQUESTED | Topic: {topic} | MID: {mid}",
-            flush=True,
+        if qos not in (0, 1, 2):
+            raise ValueError("Invalid QoS")
+
+        with self._lock:
+
+            self._subscriptions[topic] = qos
+
+            if not self.is_connected:
+                return None
+
+            return self._subscribe_locked(
+                topic,
+                qos,
+            )
+
+    def _subscribe_locked(self, topic, qos):
+
+        previous = self._requested.get(topic)
+
+        if previous and previous[0] == qos:
+            return previous[1]
+
+        rc, mid = self.client.subscribe(
+            topic,
+            qos,
+        )
+
+        if rc != mqtt.MQTT_ERR_SUCCESS:
+            raise RuntimeError(
+                f"MQTT subscribe failed: {topic}: {rc}"
+            )
+
+        self._requested[topic] = (qos, mid)
+        self._pending[mid] = topic
+
+        logger.info(
+            "MQTT SUBSCRIBE REQUESTED | Topic: %s | MID: %s",
+            topic,
+            mid,
         )
 
         return mid
 
-    def set_message_callback(self, callback):
-        if not callable(callback):
-            raise TypeError("Message callback must be callable.")
+    # =====================================================
+    #               SET MESSAGE CALLBACK
+    # =====================================================
 
-        self._message_callback = callback
-        print("MQTT MESSAGE CALLBACK REGISTERED", flush=True)
+    def set_message_callback(self, callback):
+
+        if not callable(callback):
+            raise TypeError(
+                "Message callback must be callable"
+            )
+
+        with self._lock:
+            self._message_callback = callback
+
+    # =====================================================
+    #               MQTT CONNECTION CALLBACK
+    # =====================================================
 
     def _on_connect(
         self,
@@ -155,40 +366,44 @@ class MQTTClient:
         reason_code,
         properties,
     ):
-        print(
-            f"MQTT ON_CONNECT CALLBACK | Reason: {reason_code}",
-            flush=True,
-        )
 
         if reason_code != 0:
-            print(
-                f"MQTT CONNECTION REJECTED: {reason_code}",
-                flush=True,
-            )
-            return
 
-        print("MQTT CONNECTED SUCCESSFULLY", flush=True)
+            logger.error(
+                "MQTT CONNECTION REJECTED: %s",
+                reason_code,
+            )
+
+            return
 
         with self._lock:
-            subscriptions = list(self._subscriptions.items())
 
-        if not subscriptions:
-            print("NO MQTT SUBSCRIPTIONS REGISTERED", flush=True)
-            return
+            self._requested.clear()
+            self._pending.clear()
 
-        for topic, qos in subscriptions:
-            result, mid = client.subscribe(topic, qos)
+            for topic, qos in self._subscriptions.items():
 
-            if result != mqtt.MQTT_ERR_SUCCESS:
-                print(
-                    f"MQTT SUBSCRIBE FAILED: {topic}",
-                    flush=True,
-                )
-            else:
-                print(
-                    f"MQTT SUBSCRIBE REQUESTED | " f"Topic: {topic} | MID: {mid}",
-                    flush=True,
-                )
+                try:
+
+                    self._subscribe_locked(
+                        topic,
+                        qos,
+                    )
+
+                except Exception:
+
+                    logger.exception(
+                        "MQTT subscription failed: %s",
+                        topic,
+                    )
+
+        logger.info(
+            "MQTT CONNECTED SUCCESSFULLY"
+        )
+
+    # =====================================================
+    #               SUBSCRIPTION ACK CALLBACK
+    # =====================================================
 
     def _on_subscribe(
         self,
@@ -198,11 +413,51 @@ class MQTTClient:
         reason_code_list,
         properties,
     ):
-        print(
-            f"MQTT SUBSCRIPTION ACKNOWLEDGED | "
-            f"MID: {mid} | Reasons: {reason_code_list}",
-            flush=True,
+
+        with self._lock:
+
+            topic = self._pending.pop(
+                mid,
+                None,
+            )
+
+            if not reason_code_list or any(
+                code.is_failure
+                for code in reason_code_list
+            ):
+
+                if (
+                    topic
+                    and self._requested.get(
+                        topic,
+                        (None, None),
+                    )[1] == mid
+                ):
+
+                    self._requested.pop(
+                        topic,
+                        None,
+                    )
+
+                logger.error(
+                    "MQTT SUBSCRIPTION REJECTED | "
+                    "Topic: %s | MID: %s",
+                    topic,
+                    mid,
+                )
+
+                return
+
+        logger.info(
+            "MQTT SUBSCRIPTION ACKNOWLEDGED | "
+            "Topic: %s | MID: %s",
+            topic,
+            mid,
         )
+
+    # =====================================================
+    #               DISCONNECT CALLBACK
+    # =====================================================
 
     def _on_disconnect(
         self,
@@ -212,38 +467,119 @@ class MQTTClient:
         reason_code,
         properties,
     ):
-        print(
-            f"MQTT DISCONNECTED | Reason: {reason_code} | "
-            f"Flags: {disconnect_flags}",
-            flush=True,
+
+        with self._lock:
+
+            self._requested.clear()
+            self._pending.clear()
+
+        logger.info(
+            "MQTT DISCONNECTED | Reason: %s",
+            reason_code,
         )
 
-    def _on_message(self, client, userdata, message):
-        payload = message.payload.decode(
-            "utf-8",
-            errors="replace",
+    # =====================================================
+    #               RECEIVE ALL MQTT MESSAGES
+    # =====================================================
+
+    def _on_message(
+        self,
+        client,
+        userdata,
+        message,
+    ):
+
+        # Capture Django server receipt time immediately.
+        # Do not depend on firmware RTC for this timestamp.
+
+        received_at = timezone.now()
+
+        # Print every incoming message before validation.
+        # Includes ACK, STATUS, HEARTBEAT, COMPLETION,
+        # ALERT and retained messages.
+
+        self._print_message(
+            direction="MESSAGE RECEIVED",
+            topic=message.topic,
+            payload=message.payload,
+            timestamp=received_at,
+            qos=message.qos,
+            retain=message.retain,
+            mid=message.mid,
+            dup=message.dup,
         )
 
-        print(
-            f"MQTT MESSAGE RECEIVED | " f"Topic: {message.topic} | Payload: {payload}",
-            flush=True,
-        )
+        # Preserve existing retained-message protection.
 
-        callback = self._message_callback
+        if (
+            message.retain
+            and message.topic.rsplit(
+                "/", 1
+            )[-1].lower() in {
+                "ack",
+                "status",
+                "completion",
+                "heartbeat",
+                "power",
+                "set",
+            }
+        ):
 
-        if callback is None:
-            print("MQTT MESSAGE HANDLER NOT REGISTERED", flush=True)
+            logger.warning(
+                "Retained control message ignored: %s",
+                message.topic,
+            )
+
             return
 
+        # Preserve strict UTF-8 validation.
+
         try:
-            callback(message)
-        except Exception:
-            logger.exception("MQTT message handler failed.")
+
+            message.payload.decode(
+                "utf-8",
+                errors="strict",
+            )
+
+        except UnicodeDecodeError:
+
+            logger.warning(
+                "Invalid MQTT UTF-8: %s",
+                message.topic,
+            )
+
+            return
+
+        with self._lock:
+            callback = self._message_callback
+
+        if callback is not None:
+
+            try:
+
+                callback(
+                    ReceivedMessage(
+                        message,
+                        received_at,
+                    )
+                )
+
+            except Exception:
+
+                logger.exception(
+                    "MQTT message handler failed"
+                )
+
+    # =====================================================
+    #               CONNECTION PROPERTIES
+    # =====================================================
 
     @property
     def is_connected(self):
+
         return self.client.is_connected()
 
     @property
     def is_loop_running(self):
+
         return self._loop_started

@@ -1,11 +1,5 @@
-
-import logging
-
-
-logger = logging.getLogger(__name__)
-
-
 class MQTTSubscriber:
+
     def __init__(self, mqtt_client):
         self.client = mqtt_client
 
@@ -20,8 +14,7 @@ class MQTTSubscriber:
 
     @staticmethod
     def decode_message(message):
-
         return message.payload.decode(
             "utf-8",
-            errors="replace",
+            errors="strict",
         )
