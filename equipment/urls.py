@@ -10,6 +10,8 @@ from .views import (
     EquipmentDetailView,
     FlowSensorOffView,
     FlowSensorOnView,
+    LevelSensorDisableView,
+    LevelSensorEnableView,
     LevelSensorOffView,
     LevelSensorOnView,
     MergeManualDurationView,
@@ -55,6 +57,8 @@ urlpatterns = [
     path("flow-sensor/<int:equipment_id>/off/",FlowSensorOffView.as_view(),name="flow-sensor-off",),
     path("level-sensor/<int:equipment_id>/on/",LevelSensorOnView.as_view(),name="level-sensor-on",),
     path("level-sensor/<int:equipment_id>/off/",LevelSensorOffView.as_view(),name="level-sensor-off",),
+    path("level-sensor/<int:equipment_id>/enable/",LevelSensorEnableView.as_view(),name="level-sensor-enable",),
+    path("level-sensor/<int:equipment_id>/disable/",LevelSensorDisableView.as_view(),name="level-sensor-disable",),
 
 
     # ===================== Web ===========================

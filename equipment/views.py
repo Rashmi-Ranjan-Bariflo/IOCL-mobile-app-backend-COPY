@@ -560,6 +560,40 @@ def _unresolved_asset_commands(stage, equipment):
     )
 
 
+def _telemetry_reports_active_or_fault(reported):
+    """Return True when cached live telemetry shows an active, running, or faulted asset."""
+    if not isinstance(reported, dict):
+        return False
+
+    payload = (
+        reported.get("payload")
+        if isinstance(reported.get("payload"), dict)
+        else {}
+    )
+    reported_state = str(
+        reported.get("reported_state") or payload.get("state") or ""
+    ).strip().upper()
+    reported_output = str(reported.get("reported_output_state") or "").strip().upper()
+    pump = str(reported.get("pump") or payload.get("pump") or "").strip().upper()
+    motor = str(reported.get("motor") or payload.get("motor") or "").strip().upper()
+    valve = str(reported.get("valve") or payload.get("valve") or "").strip().upper()
+    contactor = str(
+        reported.get("contactor") or payload.get("contactor") or ""
+    ).strip().upper()
+
+    return (
+        reported_output == "ON"
+        or reported_state in {"ON", "STARTING", "RUNNING", "OPEN", "OPENING", "FAULT"}
+        or pump == "ON"
+        or motor == "ON"
+        or valve in {"ON", "OPEN"}
+        or contactor == "ON"
+        or payload.get("fault_active") is True
+        or payload.get("completion_pending") is True
+        or payload.get("feedback_valid") is False
+    )
+
+
 def _fresh_off_telemetry_timestamp(controller_id, asset_id, max_age_seconds=15):
     """Return fresh server timestamp (float) if Redis confirms asset is OFF and fault-free."""
     from django.core.cache import cache
@@ -568,28 +602,69 @@ def _fresh_off_telemetry_timestamp(controller_id, asset_id, max_age_seconds=15):
     controller_code = controller_id.casefold()
     asset_code = asset_id.casefold()
 
-    snapshot = cache.get(f"mqtt_state_timestamp:{controller_code}:{asset_code}")
-    if isinstance(snapshot, dict) and snapshot.get("state") == "OFF":
-        ts = snapshot.get("timestamp")
-        if type(ts) in (int, float) and 0 <= now_ts - ts <= 30:
-            return ts
-
     reported = cache.get(f"mqtt_reported_state:{controller_code}:{asset_code}")
+    reported_ts = reported.get("received_timestamp") if isinstance(reported, dict) else None
+    if isinstance(reported, dict) and _telemetry_reports_active_or_fault(reported):
+        return None
+
     if isinstance(reported, dict):
-        ts = reported.get("received_timestamp")
         reported_state = str(reported.get("reported_state") or "").strip().upper()
         payload = reported.get("payload") if isinstance(reported.get("payload"), dict) else {}
         if (
-            type(ts) in (int, float)
-            and 0 <= now_ts - ts <= max_age_seconds
+            type(reported_ts) in (int, float)
+            and 0 <= now_ts - reported_ts <= max_age_seconds
             and reported.get("reported_output_state") == "OFF"
             and reported_state in {"OFF", "IDLE", "STOPPED"}
             and payload.get("fault_active") is not True
             and payload.get("completion_pending") is not True
             and payload.get("feedback_valid") is not False
         ):
+            return reported_ts
+
+    snapshot = cache.get(f"mqtt_state_timestamp:{controller_code}:{asset_code}")
+    if reported is None and isinstance(snapshot, dict) and snapshot.get("state") == "OFF":
+        ts = snapshot.get("timestamp")
+        if type(ts) in (int, float) and 0 <= now_ts - ts <= max_age_seconds:
             return ts
 
+    return None
+
+
+def _db_fresh_off_telemetry_timestamp(controller_id, asset_id, after_ts, max_age_seconds=60):
+    """Fallback to latest DB STATUS log when Redis cache has expired."""
+    from treatment_process.models import StageBatchEventLog
+
+    cutoff = timezone.now() - timedelta(seconds=max_age_seconds)
+    latest_status = (
+        StageBatchEventLog.objects.filter(
+            controller_id__iexact=controller_id,
+            device_id__iexact=asset_id,
+            message_type="STATUS",
+            received_at__gte=cutoff,
+        )
+        .order_by("-received_at", "-id")
+        .first()
+    )
+    if not latest_status or not isinstance(latest_status.parsed_payload, dict):
+        return None
+    ts = latest_status.received_at.timestamp()
+    if ts <= after_ts:
+        return None
+    payload = latest_status.parsed_payload
+    state = str(payload.get("state") or "").strip().upper()
+    output = str(
+        payload.get("pump") or payload.get("motor") or payload.get("valve") or ""
+    ).strip().upper()
+    contactor = str(payload.get("contactor") or "").strip().upper()
+    if (
+        output in {"OFF", "CLOSED"}
+        and (not contactor or contactor == "OFF")
+        and state in {"OFF", "IDLE", "STOPPED", "CLOSED"}
+        and payload.get("fault_active") is not True
+        and payload.get("completion_pending") is not True
+        and payload.get("feedback_valid") is not False
+    ):
+        return ts
     return None
 
 
@@ -602,15 +677,20 @@ def _reconcile_from_fresh_off_telemetry(
     pending_on_key,
     pending_off_key,
 ):
-    """Auto-reconcile older RECONCILIATION_REQUIRED logs when fresh OFF telemetry proves safe state."""
+    """Automatically remove older RECONCILIATION_REQUIRED logs when OFF telemetry proves safe state."""
     from django.core.cache import cache
+    from mqtt.service import UNRESOLVED_EVENT_REASONS, auto_remove_unresolved_records
     from treatment_process.models import (
         StageBatch,
         StageBatchEquipmentExecution,
         StageBatchEventLog,
     )
 
-    unresolved = _unresolved_asset_commands(stage, equipment)
+    unresolved = StageBatchEventLog.objects.filter(
+        stage=stage,
+        equipment=equipment,
+        reason__in=UNRESOLVED_EVENT_REASONS,
+    )
     latest = unresolved.order_by("-received_at", "-id").first()
     if latest is None:
         return False
@@ -620,9 +700,9 @@ def _reconcile_from_fresh_off_telemetry(
         or config.current_state != "OFF"
         or cache.get(pending_on_key)
         or cache.get(pending_off_key)
-        or _physical_manual_executions()
-        .filter(stage=stage, equipment=equipment, action="ON", ended_at__isnull=True)
-        .exists()
+        or EquipmentManualExecution.objects.filter(
+            stage=stage, equipment=equipment, action="ON", ended_at__isnull=True
+        ).exists()
         or StageBatch.objects.filter(
             stage=stage, status__in=["SENT", "PENDING", "RUNNING"]
         ).exists()
@@ -634,17 +714,24 @@ def _reconcile_from_fresh_off_telemetry(
 
     off_ts = _fresh_off_telemetry_timestamp(controller_id, asset_id)
     if off_ts is None or off_ts <= latest.received_at.timestamp():
+        off_ts = _db_fresh_off_telemetry_timestamp(
+            controller_id, asset_id, latest.received_at.timestamp()
+        )
+    if off_ts is None:
         return False
 
-    resolved = unresolved.update(reason="PHYSICAL_OFF_RECONCILED")
-    StageBatchEventLog.objects.filter(
+    removed = auto_remove_unresolved_records(
         stage=stage,
         equipment=equipment,
-        message_type="COMPLETION",
-        reason__in=["RECONCILIATION_REQUIRED", "EXECUTION_RECONCILIATION_REQUIRED"],
-        received_at__lt=timezone.now(),
-    ).update(reason="PHYSICAL_OFF_RECONCILED")
-    return bool(resolved)
+        before_dt=timezone.now(),
+    )
+    if removed:
+        logger.info(
+            "AUTO REMOVED UNRESOLVED RECORDS | Asset: %s | Count: %s",
+            asset_id,
+            removed,
+        )
+    return bool(removed)
 
 
 def _check_duplicate_off(
@@ -690,6 +777,17 @@ def _check_duplicate_off(
         if (
             config.current_state != "OFF"
             or open_log is not None
+            or EquipmentManualExecution.objects.filter(
+                stage=stage,
+                equipment=equipment,
+                action="ON",
+                ended_at__isnull=True,
+            ).exists()
+            or _telemetry_reports_active_or_fault(
+                cache.get(
+                    f"mqtt_reported_state:{controller_id.casefold()}:{asset_id.casefold()}"
+                )
+            )
             or pending_on is not None
             or pending_off is not None
             or controller_status != "ONLINE"
@@ -745,6 +843,59 @@ def _check_duplicate_off(
         # A failed read is not evidence of OFF. Preserve the normal stop path.
         logger.exception("Duplicate OFF verification failed | Asset: %s", asset_id)
         return None
+
+
+def _read_controller_heartbeat(controller_id):
+    """Read raw heartbeat state ('ALIVE', 'FAULT', etc.) from Redis, or None if missing/error."""
+    import redis
+    from django.conf import settings
+
+    heartbeat_key = f"iocl:controller:heartbeat:{str(controller_id or '').strip().casefold()}"
+    with redis.Redis.from_url(
+        settings.REDIS_URL,
+        decode_responses=True,
+        socket_connect_timeout=1,
+        socket_timeout=1,
+    ) as client:
+        return client.get(heartbeat_key)
+
+
+def _read_controller_availability(controller_id):
+    """Read live controller availability from its Redis heartbeat key."""
+    try:
+        heartbeat = _read_controller_heartbeat(controller_id)
+        if heartbeat is None:
+            return "OFFLINE"
+        if str(heartbeat).strip().upper() in {"ALIVE", "FAULT"}:
+            return "ONLINE"
+        return "UNKNOWN"
+    except Exception:
+        logger.exception(
+            "Controller heartbeat read failed | Controller: %s", controller_id
+        )
+        return "UNKNOWN"
+
+
+def _reactivate_config_if_heartbeat_alive(stage, config, controller_id):
+    """Reactivate INACTIVE config when stage/config are active and live heartbeat is ALIVE."""
+    if not stage.is_active or not config.is_active or config.status != "INACTIVE":
+        return False
+    try:
+        heartbeat = _read_controller_heartbeat(controller_id)
+    except Exception:
+        logger.exception("Live heartbeat check failed | Controller: %s", controller_id)
+        return False
+
+    if str(heartbeat or "").strip().upper() != "ALIVE":
+        return False
+
+    config.status = "ACTIVE"
+    config.save(update_fields=["status", "updated_at"])
+    if stage.controller_status != "ONLINE":
+        TreatmentStage.objects.filter(pk=stage.pk).exclude(
+            controller_status="ONLINE"
+        ).update(controller_status="ONLINE")
+    return True
 
 
 def _archive_failed_asset_command(
@@ -918,7 +1069,7 @@ def _record_ack_response_timing(
                 != controller_id.casefold()
                 or str(ack.get("asset_id", "")).casefold() != asset_id.casefold()
                 or not command_sent_at <= received
-                or (received - command_sent_at).total_seconds() > 2
+                or (received - command_sent_at).total_seconds() > 5
             ):
                 return result
             history = StageBatchEventLog.objects.filter(
@@ -1155,6 +1306,9 @@ class ValveOnView(APIView):
                     },
                     status=status.HTTP_400_BAD_REQUEST,
                 )
+
+            if config.status != "ACTIVE":
+                _reactivate_config_if_heartbeat_alive(stage, config, controller_id)
 
             if config.status != "ACTIVE":
 
@@ -1527,7 +1681,7 @@ class ValveOnView(APIView):
             stage_id=stage.id,
             command="ENABLE",
             sent_at=enable_sent_at,
-            timeout_seconds=2,
+            timeout_seconds=5,
         )
 
         if not enable_ack:
@@ -1763,7 +1917,7 @@ class ValveOnView(APIView):
             stage_id=stage.id,
             command="ON",
             sent_at=on_sent_at,
-            timeout_seconds=2,
+            timeout_seconds=5,
         )
 
         if not on_ack:
@@ -2070,7 +2224,7 @@ class ValveOnView(APIView):
         stage_id,
         command,
         sent_at,
-        timeout_seconds=2,
+        timeout_seconds=5,
     ):
 
         import time
@@ -2215,27 +2369,7 @@ class ValveOnView(APIView):
         return False
 
     def _get_controller_availability(self, controller_id):
-        import redis
-        from django.conf import settings
-
-        try:
-            with redis.Redis.from_url(
-                settings.REDIS_URL,
-                decode_responses=True,
-                socket_connect_timeout=1,
-                socket_timeout=1,
-            ) as client:
-                value = client.get(
-                    f"iocl:controller:heartbeat:{controller_id.strip().casefold()}"
-                )
-            if value == "ALIVE":
-                return "ONLINE"
-            return "OFFLINE" if value is None else "UNKNOWN"
-        except Exception:
-            logger.exception(
-                "Controller heartbeat read failed | Controller: %s", controller_id
-            )
-            return "UNKNOWN"
+        return _read_controller_availability(controller_id)
 
 
 # =================================================================
@@ -2591,7 +2725,7 @@ class ValveOffView(APIView):
                 asset_id=asset_id,
                 stage_id=stage.id,
                 sent_at=off_sent_at,
-                timeout_seconds=2,
+                timeout_seconds=5,
             )
 
         if not off_ack:
@@ -2855,7 +2989,7 @@ class ValveOffView(APIView):
         asset_id,
         stage_id,
         sent_at,
-        timeout_seconds=2,
+        timeout_seconds=5,
     ):
 
         import time
@@ -3006,36 +3140,7 @@ class ValveOffView(APIView):
         return False
 
     def _get_controller_availability(self, controller_id):
-        from django.conf import settings
-        import redis
-
-        heartbeat_key = f"iocl:controller:heartbeat:{controller_id.strip().casefold()}"
-        client = None
-        try:
-            client = redis.Redis.from_url(
-                settings.REDIS_URL,
-                decode_responses=True,
-                socket_connect_timeout=1,
-                socket_timeout=1,
-            )
-            heartbeat = client.get(heartbeat_key)
-            if heartbeat is None:
-                return "OFFLINE"
-            if heartbeat == "ALIVE":
-                return "ONLINE"
-            return "UNKNOWN"
-        except Exception:
-            logger.exception(
-                "Controller heartbeat lookup failed | Controller: %s",
-                controller_id,
-            )
-            return "UNKNOWN"
-        finally:
-            if client is not None:
-                try:
-                    client.close()
-                except Exception:
-                    logger.warning("Failed to close heartbeat Redis client")
+        return _read_controller_availability(controller_id)
 
 
 # ==========================================================
@@ -3155,6 +3260,9 @@ class MotorOnView(APIView):
                     },
                     status=status.HTTP_400_BAD_REQUEST,
                 )
+
+            if config.status != "ACTIVE":
+                _reactivate_config_if_heartbeat_alive(stage, config, controller_id)
 
             if config.status != "ACTIVE":
 
@@ -3527,7 +3635,7 @@ class MotorOnView(APIView):
             stage_id=stage.id,
             command="ENABLE",
             sent_at=enable_sent_at,
-            timeout_seconds=2,
+            timeout_seconds=5,
         )
 
         if not enable_ack:
@@ -3763,7 +3871,7 @@ class MotorOnView(APIView):
             stage_id=stage.id,
             command="ON",
             sent_at=on_sent_at,
-            timeout_seconds=2,
+            timeout_seconds=5,
         )
 
         if not on_ack:
@@ -4070,7 +4178,7 @@ class MotorOnView(APIView):
         stage_id,
         command,
         sent_at,
-        timeout_seconds=2,
+        timeout_seconds=5,
     ):
 
         import time
@@ -4215,27 +4323,7 @@ class MotorOnView(APIView):
         return False
 
     def _get_controller_availability(self, controller_id):
-        import redis
-        from django.conf import settings
-
-        try:
-            with redis.Redis.from_url(
-                settings.REDIS_URL,
-                decode_responses=True,
-                socket_connect_timeout=1,
-                socket_timeout=1,
-            ) as client:
-                value = client.get(
-                    f"iocl:controller:heartbeat:{controller_id.strip().casefold()}"
-                )
-            if value == "ALIVE":
-                return "ONLINE"
-            return "OFFLINE" if value is None else "UNKNOWN"
-        except Exception:
-            logger.exception(
-                "Controller heartbeat read failed | Controller: %s", controller_id
-            )
-            return "UNKNOWN"
+        return _read_controller_availability(controller_id)
 
 
 class MotorOffView(APIView):
@@ -4586,7 +4674,7 @@ class MotorOffView(APIView):
                 asset_id=asset_id,
                 stage_id=stage.id,
                 sent_at=off_sent_at,
-                timeout_seconds=2,
+                timeout_seconds=5,
             )
 
         if not off_ack:
@@ -4717,10 +4805,26 @@ class MotorOffView(APIView):
                 off_ack.get("reason"),
             )
 
+            reported = cache.get(f"mqtt_reported_state:{controller_code}:{asset_code}")
+            reported_payload = (
+                reported.get("payload")
+                if isinstance(reported, dict) and isinstance(reported.get("payload"), dict)
+                else {}
+            )
+            reported_pump = str(reported_payload.get("pump") or "").strip().upper() or None
+            reported_contactor = (
+                str(reported_payload.get("contactor") or "").strip().upper() or None
+            )
+            detail = "Controller rejected OFF command."
+            if off_ack.get("reason"):
+                detail = f"Controller rejected OFF command ({off_ack.get('reason')})."
+            if reported_pump == "OFF" and reported_contactor == "OFF":
+                detail += " Live telemetry reports pump and contactor are already OFF."
+
             return Response(
                 {
                     "success": False,
-                    "detail": "Controller rejected OFF command.",
+                    "detail": detail,
                     "data": {
                         "request_id": request_id,
                         "config_id": config.id,
@@ -4732,6 +4836,8 @@ class MotorOffView(APIView):
                         "reconciliation_required": failure["reconciliation_required"],
                         "ack_status": off_ack.get("status"),
                         "reason": off_ack.get("reason"),
+                        "reported_pump_state": reported_pump,
+                        "reported_contactor_state": reported_contactor,
                         "off_command_acknowledged": True,
                         "physical_state_confirmed": False,
                     },
@@ -4887,7 +4993,7 @@ class MotorOffView(APIView):
         asset_id,
         stage_id,
         sent_at,
-        timeout_seconds=2,
+        timeout_seconds=5,
     ):
 
         import time
@@ -5038,36 +5144,7 @@ class MotorOffView(APIView):
         return False
 
     def _get_controller_availability(self, controller_id):
-        from django.conf import settings
-        import redis
-
-        heartbeat_key = f"iocl:controller:heartbeat:{controller_id.strip().casefold()}"
-        client = None
-        try:
-            client = redis.Redis.from_url(
-                settings.REDIS_URL,
-                decode_responses=True,
-                socket_connect_timeout=1,
-                socket_timeout=1,
-            )
-            heartbeat = client.get(heartbeat_key)
-            if heartbeat is None:
-                return "OFFLINE"
-            if heartbeat == "ALIVE":
-                return "ONLINE"
-            return "UNKNOWN"
-        except Exception:
-            logger.exception(
-                "Controller heartbeat lookup failed | Controller: %s",
-                controller_id,
-            )
-            return "UNKNOWN"
-        finally:
-            if client is not None:
-                try:
-                    client.close()
-                except Exception:
-                    logger.warning("Failed to close heartbeat Redis client")
+        return _read_controller_availability(controller_id)
 
 
 # ==========================================================
@@ -5374,10 +5451,72 @@ class FlowSensorOffView(APIView):
 # ==========================================================
 
 
-class LevelSensorOnView(APIView):
+class _BaseLevelSensorCommandView(APIView):
+    """Shared business logic for enabling and disabling a stage level sensor over MQTT."""
+
     permission_classes = [IsAuthenticated]
+    command = None  # "ENABLE" or "DISABLE"
+
+    def _wait_for_sensor_ack(
+        self,
+        cache_key,
+        controller_id,
+        asset_id,
+        stage_id,
+        command,
+        sent_at,
+        timeout_seconds=5,
+    ):
+        import time
+        from django.core.cache import cache
+        from django.utils.dateparse import parse_datetime
+
+        deadline = time.monotonic() + timeout_seconds
+        expected_topic = f"aquapod/test/{controller_id}/ack"
+
+        while time.monotonic() < deadline:
+            try:
+                ack_data = cache.get(cache_key)
+            except Exception:
+                logger.exception(
+                    "Level sensor ACK cache read failed | Controller: %s | Asset: %s",
+                    controller_id,
+                    asset_id,
+                )
+                return None
+
+            if isinstance(ack_data, dict):
+                ack_controller = str(ack_data.get("controller_id") or "").strip().casefold()
+                ack_asset = str(ack_data.get("asset_id") or "").strip().casefold()
+                ack_command = str(ack_data.get("command") or "").strip().upper()
+                ack_received_at = None
+                try:
+                    if ack_data.get("received_at"):
+                        ack_received_at = parse_datetime(ack_data["received_at"])
+                except (TypeError, ValueError):
+                    ack_received_at = None
+
+                if (
+                    ack_data.get("topic") == expected_topic
+                    and ack_controller == controller_id.casefold()
+                    and ack_asset == asset_id.casefold()
+                    and ack_data.get("stage_id") == stage_id
+                    and ack_command == command
+                    and ack_received_at is not None
+                    and timezone.is_aware(ack_received_at)
+                    and sent_at <= ack_received_at <= sent_at + timedelta(seconds=timeout_seconds)
+                ):
+                    return ack_data
+
+            time.sleep(0.05)
+
+        return None
 
     def post(self, request, equipment_id):
+        from django.core.cache import cache
+
+        command = str(self.command or "").strip().upper()
+        is_enable = command == "ENABLE"
 
         equipment = get_object_or_404(
             Equipment.objects.select_related("equipment_type"),
@@ -5386,286 +5525,327 @@ class LevelSensorOnView(APIView):
 
         if not equipment.equipment_type:
             return Response(
-                {"detail": "Equipment type is not configured."},
+                {"success": False, "detail": "Equipment type is not configured."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        if "level sensor" not in equipment.equipment_type.name.lower():
+        if "level" not in equipment.equipment_type.name.lower():
             return Response(
-                {"detail": "Selected equipment is not a Level Sensor."},
+                {"success": False, "detail": "Selected equipment is not a Level Sensor."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
         serializer = EquipmentOnOffSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-
         stage_id = serializer.validated_data.get("stage_id")
 
         if not stage_id:
             return Response(
-                {"detail": "stage_id is required."},
+                {"success": False, "detail": "stage_id is required."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
         stage = get_object_or_404(TreatmentStage, id=stage_id)
+        asset_id = str(equipment.code or "").strip()
+        controller_id = str(stage.controller_id or "").strip()
 
-        with transaction.atomic():
-
-            config, created = StageEquipmentConfig.objects.get_or_create(
-                equipment=equipment,
-                stage=stage,
-                defaults={
-                    "current_state": "OFF",
-                    "status": "ACTIVE",
-                    "is_active": True,
-                },
+        if not asset_id or not controller_id:
+            return Response(
+                {"success": False, "detail": "Asset or controller ID is not configured."},
+                status=status.HTTP_400_BAD_REQUEST,
             )
 
-            config = StageEquipmentConfig.objects.select_for_update().get(id=config.id)
+        controller_code = controller_id.casefold()
+        asset_code = asset_id.casefold()
+        command_topic = f"aquapod/test/{controller_id}/asset/set"
+        ack_cache_key = f"mqtt_ack:{controller_code}:{command}:{asset_code}"
+        command_payload = {"asset_id": asset_id, "command": command}
+
+        with transaction.atomic():
+            config = (
+                StageEquipmentConfig.objects.select_for_update()
+                .filter(equipment=equipment, stage=stage)
+                .first()
+            )
+            if not config:
+                return _initialize_manual_configuration(stage, equipment)
 
             if not config.is_active:
                 return Response(
-                    {"success": False, "detail": "Level Sensor is inactive."},
+                    {"success": False, "detail": "Level Sensor configuration is inactive."},
                     status=status.HTTP_400_BAD_REQUEST,
                 )
 
-            if config.current_state == "ON":
-                return Response(
-                    {"success": False, "detail": "Level Sensor is already ON."},
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
+            if config.status != "ACTIVE":
+                _reactivate_config_if_heartbeat_alive(stage, config, controller_id)
 
-            open_log = (
-                _physical_manual_executions()
-                .filter(
-                    equipment=equipment,
-                    stage=stage,
-                    action="ON",
-                    ended_at__isnull=True,
-                )
-                .first()
-            )
-
-            if open_log:
+            if config.status != "ACTIVE":
                 return Response(
                     {
                         "success": False,
-                        "detail": "An unfinished Level Sensor execution already exists.",
-                        "log_id": open_log.id,
+                        "detail": f"Level Sensor is unavailable due to {config.status} status.",
+                        "data": {"config_id": config.id, "status": config.status},
                     },
                     status=status.HTTP_409_CONFLICT,
                 )
 
-            try:
-                subscriber_count = publish_mqtt_command(
-                    topic=topics.MQTT_LEVEL_SENSOR_SET_TOPIC,
-                    payload="ON",
-                    qos=1,
-                )
-
-                if subscriber_count == 0:
-                    return Response(
-                        {"success": False, "detail": "MQTT worker is unavailable."},
-                        status=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    )
-
-            except Exception:
-                logger.exception("Level Sensor ON command failed.")
-
+            availability = _read_controller_availability(controller_id)
+            if availability == "OFFLINE":
                 return Response(
                     {
                         "success": False,
-                        "detail": "Unable to send Level Sensor ON command.",
+                        "detail": "Controller is offline. Level Sensor command was not sent.",
+                        "data": {
+                            "config_id": config.id,
+                            "controller_id": controller_id,
+                            "asset_id": asset_id,
+                            "command": command,
+                            "controller_status": "OFFLINE",
+                            "error_code": "CONTROLLER_UNAVAILABLE",
+                            "command_sent": False,
+                        },
                     },
                     status=status.HTTP_503_SERVICE_UNAVAILABLE,
                 )
 
-            now = timezone.now()
-
-            log = EquipmentManualExecution.objects.create(
-                equipment=equipment,
-                stage=stage,
-                action="ON",
-                started_at=now,
-                performed_by=request.user,
+            reported = cache.get(f"mqtt_reported_state:{controller_code}:{asset_code}")
+            reported_enabled = (
+                reported.get("enabled") if isinstance(reported, dict) else None
             )
-
-            config.current_state = "ON"
-            config.save(update_fields=["current_state", "updated_at"])
-
-        return Response(
-            {
-                "success": True,
-                "message": "Level Sensor ON command sent successfully.",
-                "data": {
-                    "config_id": config.id,
-                    "log_id": log.id,
-                    "equipment_id": equipment.id,
-                    "equipment_name": equipment.name,
-                    "equipment_code": equipment.code,
-                    "action": "ON",
-                    "current_state": config.current_state,
-                    "started_at": log.started_at,
-                    "ended_at": log.ended_at,
-                    "duration_seconds": log.duration_seconds,
-                    "stage": {
-                        "id": stage.id,
-                        "name": stage.name,
-                    },
-                    "performed_by": request.user.id,
-                },
-            },
-            status=status.HTTP_201_CREATED,
-        )
-
-
-# ==========================================================
-#                 LEVEL SENSOR OFF VIEW
-# ==========================================================
-
-
-class LevelSensorOffView(APIView):
-    permission_classes = [IsAuthenticated]
-
-    def post(self, request, equipment_id):
-
-        equipment = get_object_or_404(
-            Equipment.objects.select_related("equipment_type"),
-            id=equipment_id,
-        )
-
-        if not equipment.equipment_type:
-            return Response(
-                {"detail": "Equipment type is not configured."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        if "level sensor" not in equipment.equipment_type.name.lower():
-            return Response(
-                {"detail": "Selected equipment is not a Level Sensor."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        stage_id = request.data.get("stage_id")
-
-        if not stage_id:
-            return Response(
-                {"detail": "stage_id is required."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        stage = get_object_or_404(TreatmentStage, id=stage_id)
-
-        with transaction.atomic():
-
-            config = (
-                StageEquipmentConfig.objects.select_for_update()
-                .filter(
-                    equipment=equipment,
-                    stage=stage,
-                    is_active=True,
-                )
-                .first()
-            )
-
-            if not config:
+            if is_enable and config.current_state == "ON" and reported_enabled is not False:
                 return Response(
                     {
                         "success": False,
-                        "detail": "Level Sensor configuration not found.",
+                        "detail": "Level Sensor is already enabled.",
+                        "data": {
+                            "config_id": config.id,
+                            "asset_id": asset_id,
+                            "current_state": config.current_state,
+                        },
                     },
                     status=status.HTTP_400_BAD_REQUEST,
                 )
 
-            if config.current_state == "OFF":
-                return Response(
-                    {"success": False, "detail": "Level Sensor is already OFF."},
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
-
-            log = (
-                _physical_manual_executions()
-                .select_for_update()
-                .filter(
+            if not is_enable:
+                has_open_log = EquipmentManualExecution.objects.filter(
                     equipment=equipment,
                     stage=stage,
                     action="ON",
                     ended_at__isnull=True,
-                )
-                .order_by("-started_at", "-id")
-                .first()
-            )
-
-            if not log:
-                return Response(
-                    {
-                        "success": False,
-                        "detail": "No active Level Sensor execution found.",
-                    },
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
-
-            try:
-                subscriber_count = publish_mqtt_command(
-                    topic=topics.MQTT_LEVEL_SENSOR_SET_TOPIC,
-                    payload="OFF",
-                    qos=1,
-                )
-
-                if subscriber_count == 0:
+                ).exists()
+                if (
+                    config.current_state == "OFF"
+                    and not has_open_log
+                    and reported_enabled is not True
+                ):
                     return Response(
-                        {"success": False, "detail": "MQTT worker is unavailable."},
-                        status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        {
+                            "success": False,
+                            "detail": "Level Sensor is already disabled.",
+                            "data": {
+                                "config_id": config.id,
+                                "asset_id": asset_id,
+                                "current_state": config.current_state,
+                            },
+                        },
+                        status=status.HTTP_400_BAD_REQUEST,
                     )
 
+            try:
+                cache.delete(ack_cache_key)
+                sent_at = timezone.now()
+                subscriber_count = publish_mqtt_command(
+                    topic=command_topic,
+                    payload=json.dumps(command_payload),
+                    qos=1,
+                )
             except Exception:
-                logger.exception("Level Sensor OFF command failed.")
-
+                logger.exception(
+                    "Level Sensor %s command publish failed | Asset: %s",
+                    command,
+                    asset_id,
+                )
                 return Response(
                     {
                         "success": False,
-                        "detail": "Unable to send Level Sensor OFF command.",
+                        "detail": f"Unable to send Level Sensor {command} command.",
                     },
                     status=status.HTTP_503_SERVICE_UNAVAILABLE,
                 )
 
-            now = timezone.now()
+            if not subscriber_count:
+                return Response(
+                    {"success": False, "detail": "MQTT worker is unavailable."},
+                    status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                )
 
-            log.ended_at = now
-            log.duration_seconds = max(
-                0,
-                int((now - log.started_at).total_seconds()),
+        ack = self._wait_for_sensor_ack(
+            cache_key=ack_cache_key,
+            controller_id=controller_id,
+            asset_id=asset_id,
+            stage_id=stage.id,
+            command=command,
+            sent_at=sent_at,
+            timeout_seconds=5,
+        )
+
+        if not ack:
+            availability = _read_controller_availability(controller_id)
+            return Response(
+                {
+                    "success": False,
+                    "detail": (
+                        f"Level Sensor {command} command was sent, but controller "
+                        "acknowledgement was not received."
+                    ),
+                    "data": {
+                        "config_id": config.id,
+                        "equipment_id": equipment.id,
+                        "asset_id": asset_id,
+                        "controller_id": controller_id,
+                        "command": command,
+                        "controller_status": (
+                            "UNRESPONSIVE" if availability == "ONLINE" else availability
+                        ),
+                        "error_code": f"{command}_ACK_TIMEOUT",
+                        "command_acknowledged": False,
+                    },
+                },
+                status=(
+                    status.HTTP_503_SERVICE_UNAVAILABLE
+                    if availability == "OFFLINE"
+                    else status.HTTP_504_GATEWAY_TIMEOUT
+                ),
             )
 
-            log.save(update_fields=["ended_at", "duration_seconds"])
+        if not ack.get("accepted"):
+            return Response(
+                {
+                    "success": False,
+                    "detail": f"Controller rejected Level Sensor {command} command.",
+                    "data": {
+                        "config_id": config.id,
+                        "equipment_id": equipment.id,
+                        "asset_id": asset_id,
+                        "controller_id": controller_id,
+                        "command": command,
+                        "command_status": "REJECTED",
+                        "ack_status": ack.get("status"),
+                        "reason": ack.get("reason"),
+                        "command_acknowledged": True,
+                    },
+                },
+                status=status.HTTP_409_CONFLICT,
+            )
 
-            config.current_state = "OFF"
-            config.save(update_fields=["current_state", "updated_at"])
+        ack_time = datetime.fromisoformat(ack["received_at"])
+        local_ack_time = timezone.localtime(ack_time)
+
+        with transaction.atomic():
+            config = StageEquipmentConfig.objects.select_for_update().get(pk=config.id)
+            if is_enable:
+                open_logs = list(
+                    EquipmentManualExecution.objects.select_for_update().filter(
+                        equipment=equipment,
+                        stage=stage,
+                        action="ON",
+                        ended_at__isnull=True,
+                    )
+                )
+                for stale_log in open_logs:
+                    stale_log.action = "OFF"
+                    stale_log.ended_at = ack_time
+                    stale_log.duration_seconds = max(
+                        0, int((ack_time - stale_log.started_at).total_seconds())
+                    )
+                    stale_log.save(
+                        update_fields=["action", "ended_at", "duration_seconds"]
+                    )
+
+                log = EquipmentManualExecution.objects.create(
+                    equipment=equipment,
+                    stage=stage,
+                    action="ON",
+                    started_at=ack_time,
+                    performed_by=request.user,
+                )
+                config.current_state = "ON"
+                config.start_time = local_ack_time.time()
+                config.end_time = None
+                config.save(
+                    update_fields=["current_state", "start_time", "end_time", "updated_at"]
+                )
+                response_status = status.HTTP_201_CREATED
+            else:
+                open_logs = list(
+                    EquipmentManualExecution.objects.select_for_update()
+                    .filter(
+                        equipment=equipment,
+                        stage=stage,
+                        action="ON",
+                        ended_at__isnull=True,
+                    )
+                    .order_by("-started_at", "-id")
+                )
+                log = open_logs[0] if open_logs else None
+                for open_log in open_logs:
+                    open_log.action = "OFF"
+                    open_log.ended_at = ack_time
+                    open_log.duration_seconds = max(
+                        0, int((ack_time - open_log.started_at).total_seconds())
+                    )
+                    open_log.save(
+                        update_fields=["action", "ended_at", "duration_seconds"]
+                    )
+                config.current_state = "OFF"
+                config.end_time = local_ack_time.time()
+                config.save(update_fields=["current_state", "end_time", "updated_at"])
+                response_status = status.HTTP_200_OK
 
         return Response(
             {
                 "success": True,
-                "message": "Level Sensor OFF command sent successfully. Existing execution updated.",
+                "message": (
+                    "Level Sensor enabled successfully."
+                    if is_enable
+                    else "Level Sensor disabled successfully."
+                ),
                 "data": {
                     "config_id": config.id,
-                    "log_id": log.id,
+                    "log_id": log.id if log else None,
                     "equipment_id": equipment.id,
                     "equipment_name": equipment.name,
-                    "equipment_code": equipment.code,
-                    "action": "OFF",
+                    "equipment_code": asset_id,
+                    "controller_id": controller_id,
+                    "command": command,
+                    "action": "ON" if is_enable else "OFF",
+                    "payload_sent": command_payload,
+                    "topic": command_topic,
                     "current_state": config.current_state,
-                    "started_at": log.started_at,
-                    "ended_at": log.ended_at,
-                    "duration_seconds": log.duration_seconds,
-                    "stage": {
-                        "id": stage.id,
-                        "name": stage.name,
-                    },
+                    "ack_status": ack.get("status"),
+                    "ack_reason": ack.get("reason"),
+                    "ack_received_at": local_ack_time.isoformat(),
+                    "started_at": log.started_at if log else None,
+                    "ended_at": log.ended_at if log else None,
+                    "duration_seconds": log.duration_seconds if log else None,
+                    "stage": {"id": stage.id, "name": stage.name},
                     "performed_by": request.user.id,
                 },
             },
-            status=status.HTTP_200_OK,
+            status=response_status,
         )
+
+
+class LevelSensorOnView(_BaseLevelSensorCommandView):
+    command = "ENABLE"
+
+
+class LevelSensorOffView(_BaseLevelSensorCommandView):
+    command = "DISABLE"
+
+
+LevelSensorEnableView = LevelSensorOnView
+LevelSensorDisableView = LevelSensorOffView
 
 
 # =========================================================

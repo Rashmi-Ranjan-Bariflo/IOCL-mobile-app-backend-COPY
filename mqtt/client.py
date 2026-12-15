@@ -1,7 +1,10 @@
 
 import json
 import logging
+import os
+import socket
 import threading
+import uuid
 
 from dataclasses import dataclass
 from datetime import datetime
@@ -10,6 +13,8 @@ import paho.mqtt.client as mqtt
 
 from django.conf import settings
 from django.utils import timezone
+
+from .topics import is_print_suppressed_topic
 
 
 logger = logging.getLogger(__name__)
@@ -28,8 +33,13 @@ class MQTTClient:
 
     def __init__(self):
 
+        base_client_id = str(getattr(settings, "MQTT_CLIENT_ID", "") or "AQUAPOD_DJANGO").strip()
+        unique_client_id = (
+            f"{base_client_id}-{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:6]}"
+        )[:64]
+
         self.client = mqtt.Client(
-            client_id=settings.MQTT_CLIENT_ID,
+            client_id=unique_client_id,
             callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
             protocol=mqtt.MQTTv311,
             clean_session=True,
@@ -104,6 +114,8 @@ class MQTTClient:
         mid=None,
         dup=None,
     ):
+        if is_print_suppressed_topic(topic):
+            return
 
         try:
 

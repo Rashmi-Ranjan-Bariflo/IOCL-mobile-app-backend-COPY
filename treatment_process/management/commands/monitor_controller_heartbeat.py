@@ -74,8 +74,8 @@ class Command(BaseCommand):
 
                         if stage["controller_status"] != "ONLINE":
                             online_ids.append(stage["id"])
-                            if heartbeat_value == "ALIVE":
-                                alive_online_ids.append(stage["id"])
+                        if heartbeat_value == "ALIVE":
+                            alive_online_ids.append(stage["id"])
 
                     else:
 
@@ -92,17 +92,22 @@ class Command(BaseCommand):
                         controller_status="ONLINE"
                     )
 
-                    if alive_online_ids:
-                        StageEquipmentConfig.objects.filter(
-                            stage_id__in=alive_online_ids,
-                            is_active=True,
-                            status="INACTIVE",
-                        ).update(status="ACTIVE")
-
                     logger.info(
                         "Controllers marked ONLINE: %s",
                         online_ids,
                     )
+
+                if alive_online_ids:
+                    activated_configs = StageEquipmentConfig.objects.filter(
+                        stage_id__in=alive_online_ids,
+                        is_active=True,
+                        status="INACTIVE",
+                    ).update(status="ACTIVE")
+                    if activated_configs:
+                        logger.info(
+                            "Activated configurations for ALIVE controllers: %s",
+                            activated_configs,
+                        )
 
                 # 6. Mark controllers OFFLINE
                 if offline_ids:

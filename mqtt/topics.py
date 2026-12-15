@@ -117,3 +117,15 @@ MQTT_SUBSCRIPTION_TOPICS = [
     WAST_WATER_COMPLETION,
     WAST_WATER_HEARTBEAT,
 ]
+
+SILENT_STATUS_CONTROLLERS = frozenset({"controller002"})
+
+
+def is_print_suppressed_topic(topic):
+    """Return True when status console printing is disabled for this topic."""
+    parts = [part.casefold() for part in str(topic or "").strip("/").split("/") if part]
+    return (
+        len(parts) >= 2
+        and parts[-1] == "status"
+        and parts[-2] in SILENT_STATUS_CONTROLLERS
+    )

@@ -13,6 +13,7 @@ from .topics import (
     CONTROLLER_HEARTBEAT_TIMEOUT_SECONDS,
     MQTT_SUBSCRIPTION_TOPICS,
     DEVICE_STATUS,
+    is_print_suppressed_topic,
 )
 from treatment_process.models import (
     TreatmentStage,
@@ -51,6 +52,38 @@ def _physical_manual_executions():
     return EquipmentManualExecution.objects.exclude(pk__in=Subquery(ids))
 
 
+UNRESOLVED_EVENT_REASONS = (
+    "RECONCILIATION_REQUIRED",
+    "EXECUTION_RECONCILIATION_REQUIRED",
+)
+
+
+def auto_remove_unresolved_records(
+    stage=None,
+    equipment=None,
+    controller_id=None,
+    device_id=None,
+    before_dt=None,
+    exclude_pk=None,
+):
+    """Automatically delete resolved RECONCILIATION_REQUIRED records from StageBatchEventLog."""
+    qs = StageBatchEventLog.objects.filter(reason__in=UNRESOLVED_EVENT_REASONS)
+    if stage is not None:
+        qs = qs.filter(stage=stage)
+    if equipment is not None:
+        qs = qs.filter(equipment=equipment)
+    if controller_id:
+        qs = qs.filter(controller_id__iexact=controller_id)
+    if device_id:
+        qs = qs.filter(device_id__iexact=device_id)
+    if before_dt is not None:
+        qs = qs.filter(received_at__lte=before_dt)
+    if exclude_pk is not None:
+        qs = qs.exclude(pk=exclude_pk)
+    deleted_count, _ = qs.delete()
+    return deleted_count
+
+
 logger = logging.getLogger(__name__)
 
 
@@ -74,12 +107,17 @@ def measure_execution(func):
             #     func.__name__,
             #     elapsed_ms,
             # )
-            print(
-                f"\nMQTT PERFORMANCE | "
-                f"Handler: {func.__name__} | "
-                f"Execution Time: {elapsed_ms:.3f} ms\n",
-                flush=True,
+            suppress_print = is_print_suppressed_topic(kwargs.get("topic")) or any(
+                isinstance(arg, str) and is_print_suppressed_topic(arg)
+                for arg in args[1:]
             )
+            if not suppress_print:
+                print(
+                    f"\nMQTT PERFORMANCE | "
+                    f"Handler: {func.__name__} | "
+                    f"Execution Time: {elapsed_ms:.3f} ms\n",
+                    flush=True,
+                )
 
     return wrapper
 
@@ -238,12 +276,18 @@ class MQTTService:
             "ENABLE_ACK",
         }:
             command = "ENABLE"
+        elif not command and event in {
+            "DISABLE",
+            "DISABLE_ACK",
+        }:
+            command = "DISABLE"
 
         is_asset_ack = bool(
             asset_id
             and command
             in {
                 "ENABLE",
+                "DISABLE",
                 "ON",
                 "OFF",
             }
@@ -1199,37 +1243,37 @@ class MQTTService:
                         ]
                     )
 
+                # Close any remaining open manual execution for this asset once physical OFF is confirmed.
+                remaining_open = list(
+                    EquipmentManualExecution.objects.select_for_update()
+                    .filter(
+                        stage=stage,
+                        equipment=equipment,
+                        action="ON",
+                        ended_at__isnull=True,
+                        started_at__lte=received_at,
+                    )
+                )
+                for open_exec in remaining_open:
+                    open_exec.ended_at = received_at
+                    open_exec.action = "OFF"
+                    open_exec.duration_seconds = (
+                        duration
+                        if duration_valid
+                        else max(
+                            0,
+                            int((received_at - open_exec.started_at).total_seconds()),
+                        )
+                    )
+                    open_exec.save(
+                        update_fields=["action", "ended_at", "duration_seconds"]
+                    )
+
                 # =====================================
                 # MANUAL MOTOR COMPLETION CONFIG UPDATE
                 # =====================================
 
                 if is_motor_off_completion:
-                    remaining_open = list(
-                        _physical_manual_executions()
-                        .select_for_update()
-                        .filter(
-                            stage=stage,
-                            equipment=equipment,
-                            action="ON",
-                            ended_at__isnull=True,
-                            started_at__lte=received_at,
-                        )
-                    )
-                    for open_exec in remaining_open:
-                        open_exec.ended_at = received_at
-                        open_exec.action = "OFF"
-                        open_exec.duration_seconds = (
-                            duration
-                            if duration_valid
-                            else max(
-                                0,
-                                int((received_at - open_exec.started_at).total_seconds()),
-                            )
-                        )
-                        open_exec.save(
-                            update_fields=["action", "ended_at", "duration_seconds"]
-                        )
-
                     config.current_state = "OFF"
                     config.end_time = timezone.localtime(received_at).time()
 
@@ -1349,15 +1393,18 @@ class MQTTService:
 
                 # Clear any prior unresolved completion/command markers for this asset if no open execution remains.
                 if not newer_manual and not active_batch_exec:
-                    StageBatchEventLog.objects.filter(
+                    removed = auto_remove_unresolved_records(
                         stage=stage,
                         equipment=equipment,
-                        reason__in=[
-                            "RECONCILIATION_REQUIRED",
-                            "EXECUTION_RECONCILIATION_REQUIRED",
-                        ],
-                        received_at__lte=received_at,
-                    ).exclude(pk=event_log.pk).update(reason="PHYSICAL_OFF_RECONCILED")
+                        before_dt=received_at,
+                        exclude_pk=event_log.pk,
+                    )
+                    if removed:
+                        logger.info(
+                            "COMPLETION AUTO REMOVED UNRESOLVED | Asset: %s | Removed: %s",
+                            asset_id,
+                            removed,
+                        )
 
                 logger.info(
                     "COMPLETION EXECUTION CLOSED | "
@@ -1451,20 +1498,19 @@ class MQTTService:
                     .update(controller_status="ONLINE")
                 )
 
-            if heartbeat == "ALIVE" and (
-                stage_updated > 0 or prev_heartbeat == "FAULT"
-            ):
+            if heartbeat == "ALIVE":
                 updated_configs = StageEquipmentConfig.objects.filter(
                     stage_id=stage.pk,
                     is_active=True,
                     status="INACTIVE",
                 ).update(status="ACTIVE")
 
-                logger.info(
-                    "CONTROLLER ONLINE | Stage: %s | Activated Configurations: %s",
-                    stage.name,
-                    updated_configs,
-                )
+                if stage_updated > 0 or prev_heartbeat == "FAULT" or updated_configs > 0:
+                    logger.info(
+                        "CONTROLLER ONLINE | Stage: %s | Activated Configurations: %s",
+                        stage.name,
+                        updated_configs,
+                    )
             elif stage_updated > 0:
                 logger.info(
                     "CONTROLLER ONLINE (FAULT HEARTBEAT) | Stage: %s",
@@ -1587,11 +1633,18 @@ class MQTTService:
             state = str(asset.get("state") or "").strip().upper()
             output = str(asset.get("pump") or asset.get("motor") or "").strip().upper()
             contactor = str(asset.get("contactor") or "").strip().upper()
+            level_state = str(asset.get("level") or "").strip().upper()
+            enabled_flag = asset.get("enabled")
             reported_output_state = None
             if output == contactor == "ON" and state in {"ON", "RUNNING"}:
                 reported_output_state = "ON"
             elif output == contactor == "OFF" and state in {"OFF", "IDLE", "STOPPED"}:
                 reported_output_state = "OFF"
+            elif not output and not contactor and ("enabled" in asset or level_state):
+                if enabled_flag is True:
+                    reported_output_state = "ON"
+                elif enabled_flag is False or level_state == "DISABLED":
+                    reported_output_state = "OFF"
             cache.set(
                 key,
                 {
@@ -1610,6 +1663,8 @@ class MQTTService:
                     "motor": asset.get("motor"),
                     "valve": asset.get("valve"),
                     "contactor": asset.get("contactor"),
+                    "enabled": enabled_flag,
+                    "level": asset.get("level"),
                     "physical_state_confirmed": False,
                     "payload": asset,
                 },
@@ -2419,7 +2474,7 @@ class MQTTService:
                                 and ack_received is not None
                                 and timezone.is_aware(ack_received)
                                 and sent <= ack_received <= status_received_at
-                                and (ack_received - sent).total_seconds() <= 2
+                                and (ack_received - sent).total_seconds() <= 5
                                 and (
                                     effective_clockless
                                     or (
@@ -2473,12 +2528,26 @@ class MQTTService:
                             or feedback[0].get("feedback_valid") is False
                         ):
                             continue
+                        has_open_manual_on = (
+                            new_state == "ON"
+                            and previous_state != "ON"
+                            and not batch
+                            and not on_confirmed
+                            and EquipmentManualExecution.objects.filter(
+                                stage=stage,
+                                equipment=current_equipment,
+                                action="ON",
+                                ended_at__isnull=True,
+                            ).exists()
+                        )
                         if (
                             new_state == "ON"
                             and previous_state != "ON"
                             and not batch
                             and not on_confirmed
+                            and not has_open_manual_on
                         ):
+                            cache.delete(state_timestamp_key)
                             continue
                     finalize = []
 
@@ -2950,31 +3019,18 @@ class MQTTService:
                                 status="RUNNING",
                             ).exists()
                         ):
-                            resolved = StageBatchEventLog.objects.filter(
+                            removed = auto_remove_unresolved_records(
                                 stage=stage,
                                 equipment=current_equipment,
-                                controller_id__iexact=controller_id,
-                                device_id__iexact=asset_code,
-                                message_type__in=["ACK", "COMPLETION"],
-                                event__in=[
-                                    "OFF_ACK_TIMEOUT",
-                                    "OFF_REJECTED",
-                                    "ON_ACK_TIMEOUT",
-                                    "ON_REJECTED",
-                                    "PROCESS_COMPLETED",
-                                    "PROCESS_ABORTED",
-                                ],
-                                reason__in=[
-                                    "RECONCILIATION_REQUIRED",
-                                    "EXECUTION_RECONCILIATION_REQUIRED",
-                                ],
-                                received_at__lt=effective_datetime,
-                            ).update(reason="PHYSICAL_OFF_RECONCILED")
-                            if resolved:
+                                controller_id=controller_id,
+                                device_id=asset_code,
+                                before_dt=effective_datetime,
+                            )
+                            if removed:
                                 logger.info(
-                                    "ASSET RECONCILED | Asset: %s | Records: %s | STATUS ID: %s",
+                                    "ASSET UNRESOLVED RECORDS REMOVED | Asset: %s | Removed: %s | STATUS ID: %s",
                                     asset_code,
-                                    resolved,
+                                    removed,
                                     event_log.id,
                                 )
 
@@ -3613,12 +3669,15 @@ class MQTTService:
         else:
             message_type = topic_parts[3].lower()
 
-        logger.info(
-            "MQTT MESSAGE RECEIVED | Controller: %s | Type: %s | Payload: %s",
-            controller_id,
-            message_type,
-            payload,
-        )
+        suppress_status_output = is_print_suppressed_topic(topic)
+
+        if not suppress_status_output:
+            logger.info(
+                "MQTT MESSAGE RECEIVED | Controller: %s | Type: %s | Payload: %s",
+                controller_id,
+                message_type,
+                payload,
+            )
 
         # =====================================================
         #                COMPLETION ACK
@@ -3694,10 +3753,11 @@ class MQTTService:
                 received_at=received_at,
             )
 
-            logger.info(
-                "CONTROLLER STATUS RECEIVED | %s",
-                controller_id,
-            )
+            if not suppress_status_output:
+                logger.info(
+                    "CONTROLLER STATUS RECEIVED | %s",
+                    controller_id,
+                )
 
         # =====================================================
         #                         ALERT
