@@ -457,8 +457,18 @@ class MQTTService:
                                 )
 
                                 motor_pending = cache.get(motor_pending_key)
+                                motor_exec_id = (
+                                    motor_pending.get("manual_execution_id")
+                                    if isinstance(motor_pending, dict)
+                                    else None
+                                )
+                                motor_enable_lock_key = (
+                                    f"manual_motor_enable_lock:{controller_code}:{asset_code}:{motor_exec_id}"
+                                )
 
-                                if motor_pending:
+                                if motor_pending and motor_exec_id and cache.add(
+                                    motor_enable_lock_key, "1", timeout=10
+                                ):
                                     motor_ack_success = (
                                         data.get("accepted") is True
                                         and data.get("enabled") is True
@@ -493,28 +503,30 @@ class MQTTService:
 
                                         on_topic = f"aquapod/test/{controller_id}/asset/set"
 
+                                        # Update the existing execution record before publishing ON.
+                                        EquipmentManualExecution.objects.filter(
+                                            id=motor_pending["manual_execution_id"]
+                                        ).update(action="ON")
+
+                                        # Register active_key before publishing ON so fast ON ACKs
+                                        # and periodic STATUS messages see the pending startup state.
+                                        active_key = (
+                                            f"manual_motor_active:{controller_code}:{asset_code}"
+                                        )
+                                        active_data = dict(motor_pending)
+                                        active_data["on_confirmed"] = False
+                                        cache.set(
+                                            active_key,
+                                            active_data,
+                                            timeout=motor_pending["duration_sec"] + 300,
+                                        )
+                                        cache.delete(motor_pending_key)
+
                                         publish_mqtt_command(
                                             topic=on_topic,
                                             payload=json.dumps(on_payload),
                                             qos=1,
                                         )
-
-                                        # Update the existing execution record when ON is published.
-                                        EquipmentManualExecution.objects.filter(
-                                            id=motor_pending["manual_execution_id"]
-                                        ).update(action="ON")
-
-                                        # Keep the execution ID for ON ACK and completion handling.
-                                        active_key = (
-                                            f"manual_motor_active:{controller_code}:{asset_code}"
-                                        )
-                                        cache.set(
-                                            active_key,
-                                            motor_pending,
-                                            timeout=motor_pending["duration_sec"] + 300,
-                                        )
-
-                                        cache.delete(motor_pending_key)
 
                                         logger.info(
                                             "MANUAL MOTOR ON COMMAND PUBLISHED | Asset: %s",
@@ -544,50 +556,85 @@ class MQTTService:
                                     )
 
                                     if motor_on_success:
-                                        updated = EquipmentManualExecution.objects.filter(
-                                            id=motor_active["manual_execution_id"],
-                                            action="ON",
-                                            ended_at__isnull=True,
-                                        ).update(
-                                            started_at=timezone.now()
+                                        on_lock_key = (
+                                            f"manual_motor_on_lock:{controller_code}:{asset_code}:"
+                                            f"{motor_active.get('manual_execution_id')}"
                                         )
-
-                                        if updated:
-
-                                            # Update motor configuration state to ON
-                                            StageEquipmentConfig.objects.filter(
-                                                stage__controller_id__iexact=controller_code,
-                                                equipment__code__iexact=asset_code,
+                                        if not motor_active.get("on_confirmed") and cache.add(
+                                            on_lock_key, "1", timeout=10
+                                        ):
+                                            updated = EquipmentManualExecution.objects.filter(
+                                                id=motor_active["manual_execution_id"],
                                             ).update(
-                                                current_state="ON",
-                                                start_time=timezone.localtime().time(),
+                                                action="ON",
+                                                started_at=received_at,
+                                                ended_at=None,
+                                                duration_seconds=None,
                                             )
 
-                                            logger.info(
-                                                "MANUAL MOTOR ON ACK SUCCESS | Asset: %s",
-                                                asset_code,
-                                            )
+                                            if updated:
+                                                motor_active["on_confirmed"] = True
+                                                motor_active["started_at"] = received_at.isoformat()
+                                                cache.set(
+                                                    active_key,
+                                                    motor_active,
+                                                    timeout=motor_active["duration_sec"] + 300,
+                                                )
 
-                                        else:
-                                            logger.warning(
-                                                "MANUAL MOTOR EXECUTION RECORD NOT UPDATED | Asset: %s",
-                                                asset_code,
-                                            )
+                                                # Update motor configuration state to ON
+                                                StageEquipmentConfig.objects.filter(
+                                                    stage__controller_id__iexact=controller_code,
+                                                    equipment__code__iexact=asset_code,
+                                                ).update(
+                                                    current_state="ON",
+                                                    start_time=timezone.localtime(received_at).time(),
+                                                    end_time=None,
+                                                )
+
+                                                logger.info(
+                                                    "MANUAL MOTOR ON ACK SUCCESS | Asset: %s",
+                                                    asset_code,
+                                                )
+
+                                            else:
+                                                logger.warning(
+                                                    "MANUAL MOTOR EXECUTION RECORD NOT UPDATED | Asset: %s",
+                                                    asset_code,
+                                                )
 
                                     else:
-                                        logger.warning(
-                                            "MANUAL MOTOR ON ACK FAILED | Asset: %s",
-                                            asset_code,
+                                        motor_already_running = (
+                                            bool(motor_active.get("on_confirmed"))
+                                            or str(data.get("motor", "")).strip().upper() == "ON"
+                                            or str(data.get("reason", "")).strip().upper() == "MOTOR_RUNNING"
                                         )
-                                        EquipmentManualExecution.objects.filter(
-                                            id=motor_active["manual_execution_id"],
-                                            ended_at__isnull=True,
-                                        ).update(
-                                            action="OFF",
-                                            ended_at=received_at,
-                                            duration_seconds=0,
-                                        )
-                                        cache.delete(active_key)
+                                        if motor_already_running:
+                                            if not motor_active.get("on_confirmed"):
+                                                motor_active["on_confirmed"] = True
+                                                cache.set(
+                                                    active_key,
+                                                    motor_active,
+                                                    timeout=motor_active["duration_sec"] + 300,
+                                                )
+                                            logger.info(
+                                                "MANUAL MOTOR ON ACK IGNORED (ALREADY RUNNING) | Asset: %s | Reason: %s",
+                                                asset_code,
+                                                data.get("reason"),
+                                            )
+                                        else:
+                                            logger.warning(
+                                                "MANUAL MOTOR ON ACK FAILED | Asset: %s",
+                                                asset_code,
+                                            )
+                                            EquipmentManualExecution.objects.filter(
+                                                id=motor_active["manual_execution_id"],
+                                                ended_at__isnull=True,
+                                            ).update(
+                                                action="OFF",
+                                                ended_at=received_at,
+                                                duration_seconds=0,
+                                            )
+                                            cache.delete(active_key)
 
 
                                                         
@@ -932,6 +979,72 @@ class MQTTService:
 
                 if duplicate:
                     if is_motor_off_completion:
+                        motor_active = cache.get(motor_active_key)
+                        motor_off_pending = cache.get(motor_off_pending_key)
+                        cached_manual_id = (
+                            data.get("manual_execution_id")
+                            or (
+                                motor_off_pending.get("manual_execution_id")
+                                if isinstance(motor_off_pending, dict)
+                                else None
+                            )
+                            or (
+                                motor_active.get("manual_execution_id")
+                                if isinstance(motor_active, dict)
+                                else None
+                            )
+                        )
+                        if cached_manual_id:
+                            manual_exec = (
+                                _physical_manual_executions()
+                                .select_for_update()
+                                .filter(
+                                    id=cached_manual_id,
+                                    equipment=equipment,
+                                    stage=stage,
+                                )
+                                .first()
+                            )
+                            if manual_exec and (
+                                manual_exec.action != "OFF"
+                                or manual_exec.ended_at is None
+                                or (
+                                    duration_valid
+                                    and manual_exec.duration_seconds != duration
+                                )
+                            ):
+                                if manual_exec.ended_at is None or (
+                                    duration_valid
+                                    and duration > 0
+                                    and manual_exec.duration_seconds in (None, 0)
+                                ):
+                                    manual_exec.ended_at = received_at
+                                manual_exec.duration_seconds = (
+                                    duration
+                                    if duration_valid
+                                    else max(
+                                        0,
+                                        int(
+                                            (
+                                                received_at - manual_exec.started_at
+                                            ).total_seconds()
+                                        ),
+                                    )
+                                )
+                                manual_exec.action = "OFF"
+                                manual_exec.save(
+                                    update_fields=[
+                                        "action",
+                                        "ended_at",
+                                        "duration_seconds",
+                                    ]
+                                )
+                        if config.current_state != "OFF":
+                            config.current_state = "OFF"
+                            config.end_time = timezone.localtime(received_at).time()
+                            config.save(
+                                update_fields=["current_state", "end_time", "updated_at"]
+                            )
                         transaction.on_commit(_clear_motor_completion_cache)
                     logger.info(
                         "Duplicate completion ignored | Asset: %s",
@@ -1177,17 +1290,14 @@ class MQTTService:
 
                 if manual_execution_id:
 
-                    manual_execution = (
-                        _physical_manual_executions()
-                        .select_for_update()
-                        .filter(
-                            id=manual_execution_id,
-                            equipment=equipment,
-                            stage=stage,
-                            action="ON",
-                        )
-                        .first()
+                    manual_qs = _physical_manual_executions().select_for_update().filter(
+                        id=manual_execution_id,
+                        equipment=equipment,
+                        stage=stage,
                     )
+                    if not is_motor_off_completion:
+                        manual_qs = manual_qs.filter(action="ON")
+                    manual_execution = manual_qs.first()
 
                 if batch_execution_id:
 
@@ -1218,7 +1328,12 @@ class MQTTService:
                         return
                     if completed_ts < manual_execution.started_at.timestamp() - 1:
                         return
-                    if manual_execution.ended_at is None:
+                    if manual_execution.ended_at is None or (
+                        is_motor_off_completion
+                        and duration_valid
+                        and duration > 0
+                        and manual_execution.duration_seconds in (None, 0)
+                    ):
                         manual_execution.ended_at = received_at
 
                     manual_execution.duration_seconds = (
@@ -2658,6 +2773,41 @@ class MQTTService:
                                 previous_state,
                             )
 
+                        if asset_code.endswith("_motor1") and not manual_executions:
+                            motor_active_cache = cache.get(
+                                f"manual_motor_active:{controller_code}:{asset_code}"
+                            )
+                            if (
+                                isinstance(motor_active_cache, dict)
+                                and motor_active_cache.get("on_confirmed")
+                                and motor_active_cache.get("manual_execution_id")
+                            ):
+                                active_exec = (
+                                    _physical_manual_executions()
+                                    .select_for_update()
+                                    .filter(
+                                        id=motor_active_cache["manual_execution_id"],
+                                        equipment=current_equipment,
+                                        stage=stage,
+                                    )
+                                    .first()
+                                )
+                                if active_exec and (
+                                    active_exec.action != "ON"
+                                    or active_exec.ended_at is not None
+                                ):
+                                    active_exec.action = "ON"
+                                    active_exec.ended_at = None
+                                    active_exec.duration_seconds = None
+                                    active_exec.save(
+                                        update_fields=[
+                                            "action",
+                                            "ended_at",
+                                            "duration_seconds",
+                                        ]
+                                    )
+                                    manual_executions.append(active_exec)
+
                         # -------------------------------------
                         # MANUAL EXECUTION CONFIRMED
                         # -------------------------------------
@@ -2738,11 +2888,42 @@ class MQTTService:
 
                         duration_seconds = None
 
+                        starting_manual_exec_id = None
+                        if asset_code.endswith("_motor1"):
+                            motor_pending_cache = cache.get(
+                                f"manual_motor_pending:{controller_code}:{asset_code}"
+                            )
+                            motor_active_cache = cache.get(
+                                f"manual_motor_active:{controller_code}:{asset_code}"
+                            )
+                            if isinstance(motor_pending_cache, dict):
+                                starting_manual_exec_id = motor_pending_cache.get(
+                                    "manual_execution_id"
+                                )
+                            elif isinstance(
+                                motor_active_cache, dict
+                            ) and not motor_active_cache.get("on_confirmed"):
+                                starting_manual_exec_id = motor_active_cache.get(
+                                    "manual_execution_id"
+                                )
+
                         # -------------------------------------
                         # COMPLETE MANUAL EXECUTION RECORDS
                         # -------------------------------------
 
                         for manual_execution in manual_executions:
+
+                            if (
+                                starting_manual_exec_id is not None
+                                and manual_execution.id == starting_manual_exec_id
+                            ):
+                                logger.debug(
+                                    "PENDING MOTOR STARTUP STATUS IGNORED | "
+                                    "Asset: %s | Log ID: %s",
+                                    asset_code,
+                                    manual_execution.id,
+                                )
+                                continue
 
                             if not manual_execution.started_at:
 

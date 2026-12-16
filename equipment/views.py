@@ -499,18 +499,25 @@ class EquipmentDetailView(APIView):
 # ===================================================
 #                 VALVE ON VIEW
 # ===================================================
-def _initialize_manual_configuration(stage, equipment):
-    """Initialize from registered stage membership, without assuming physical state."""
+def _is_registered_stage_equipment(stage, equipment):
+    """Return True when stage and equipment are active, uniquely coded, and linked."""
     controller = str(stage.controller_id or "").strip()
     asset = str(equipment.code or "").strip()
-    if (
-        not stage.is_active or not equipment.is_active
-        or not controller or not asset
-        or stage.user_id != equipment.user_id
-        or not stage.equipments.filter(pk=equipment.pk).exists()
-        or TreatmentStage.objects.filter(controller_id__iexact=controller).count() != 1
-        or Equipment.objects.filter(code__iexact=asset).count() != 1
-    ):
+    return (
+        stage.is_active
+        and equipment.is_active
+        and bool(controller)
+        and bool(asset)
+        and stage.user_id == equipment.user_id
+        and stage.equipments.filter(pk=equipment.pk).exists()
+        and TreatmentStage.objects.filter(controller_id__iexact=controller).count() == 1
+        and Equipment.objects.filter(code__iexact=asset).count() == 1
+    )
+
+
+def _initialize_manual_configuration(stage, equipment):
+    """Initialize from registered stage membership, without assuming physical state."""
+    if not _is_registered_stage_equipment(stage, equipment):
         return Response(
             {"success": False, "detail": "Equipment is not registered to this stage.",
              "error_code": "ASSET_MAPPING_REQUIRED", "command_sent": False},
@@ -5568,7 +5575,45 @@ class _BaseLevelSensorCommandView(APIView):
                 .first()
             )
             if not config:
-                return _initialize_manual_configuration(stage, equipment)
+                if not _is_registered_stage_equipment(stage, equipment):
+                    return Response(
+                        {
+                            "success": False,
+                            "detail": "Equipment is not registered to this stage.",
+                            "error_code": "ASSET_MAPPING_REQUIRED",
+                            "command_sent": False,
+                        },
+                        status=status.HTTP_409_CONFLICT,
+                    )
+                try:
+                    heartbeat = _read_controller_heartbeat(controller_id)
+                except Exception:
+                    logger.exception(
+                        "Live heartbeat check failed | Controller: %s", controller_id
+                    )
+                    heartbeat = None
+                initial_status = (
+                    "ACTIVE"
+                    if str(heartbeat or "").strip().upper() == "ALIVE"
+                    else "INACTIVE"
+                )
+                config, _ = StageEquipmentConfig.objects.get_or_create(
+                    stage=stage,
+                    equipment=equipment,
+                    defaults={
+                        "status": initial_status,
+                        "is_active": True,
+                        "current_state": "OFF",
+                        "duration_seconds": None,
+                    },
+                )
+                config = StageEquipmentConfig.objects.select_for_update().get(
+                    pk=config.pk
+                )
+                if initial_status == "ACTIVE" and stage.controller_status != "ONLINE":
+                    TreatmentStage.objects.filter(pk=stage.pk).exclude(
+                        controller_status="ONLINE"
+                    ).update(controller_status="ONLINE")
 
             if not config.is_active:
                 return Response(
@@ -5579,18 +5624,8 @@ class _BaseLevelSensorCommandView(APIView):
             if config.status != "ACTIVE":
                 _reactivate_config_if_heartbeat_alive(stage, config, controller_id)
 
-            if config.status != "ACTIVE":
-                return Response(
-                    {
-                        "success": False,
-                        "detail": f"Level Sensor is unavailable due to {config.status} status.",
-                        "data": {"config_id": config.id, "status": config.status},
-                    },
-                    status=status.HTTP_409_CONFLICT,
-                )
-
             availability = _read_controller_availability(controller_id)
-            if availability == "OFFLINE":
+            if config.status in {"ACTIVE", "INACTIVE"} and availability == "OFFLINE":
                 return Response(
                     {
                         "success": False,
@@ -5606,6 +5641,16 @@ class _BaseLevelSensorCommandView(APIView):
                         },
                     },
                     status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                )
+
+            if config.status != "ACTIVE":
+                return Response(
+                    {
+                        "success": False,
+                        "detail": f"Level Sensor is unavailable due to {config.status} status.",
+                        "data": {"config_id": config.id, "status": config.status},
+                    },
+                    status=status.HTTP_409_CONFLICT,
                 )
 
             reported = cache.get(f"mqtt_reported_state:{controller_code}:{asset_code}")
@@ -7789,6 +7834,32 @@ class MixingMotorOffAPIView(APIView):
             .order_by("-created_at")
             .first()
         )
+
+        if not manual_execution:
+            active_motor_cache = cache.get(
+                f"manual_motor_active:{controller_code}:{asset_code}"
+            )
+            active_exec_id = (
+                active_motor_cache.get("manual_execution_id")
+                if isinstance(active_motor_cache, dict)
+                else None
+            )
+            if active_exec_id:
+                manual_execution = EquipmentManualExecution.objects.filter(
+                    id=active_exec_id,
+                    equipment=equipment_config.equipment,
+                    stage=stage,
+                ).first()
+                if manual_execution and (
+                    manual_execution.action != "ON"
+                    or manual_execution.ended_at is not None
+                ):
+                    manual_execution.action = "ON"
+                    manual_execution.ended_at = None
+                    manual_execution.duration_seconds = None
+                    manual_execution.save(
+                        update_fields=["action", "ended_at", "duration_seconds"]
+                    )
 
         if not manual_execution:
             return Response(
