@@ -1217,6 +1217,9 @@ class MQTTService:
                         str(
                             data.get("pump")
                             or data.get("motor")
+                            or data.get("compressor")
+                            or data.get("stepper")
+                            or data.get("stepper_motor")
                             or data.get("valve")
                             or ""
                         )
@@ -1746,7 +1749,14 @@ class MQTTService:
                 f"mqtt_reported_state:{controller_id.casefold()}:{asset_id.casefold()}"
             )
             state = str(asset.get("state") or "").strip().upper()
-            output = str(asset.get("pump") or asset.get("motor") or "").strip().upper()
+            output = str(
+                asset.get("pump")
+                or asset.get("motor")
+                or asset.get("compressor")
+                or asset.get("stepper")
+                or asset.get("stepper_motor")
+                or ""
+            ).strip().upper()
             contactor = str(asset.get("contactor") or "").strip().upper()
             level_state = str(asset.get("level") or "").strip().upper()
             enabled_flag = asset.get("enabled")
@@ -2013,6 +2023,30 @@ class MQTTService:
                 "expected_state": "OFF",
                 "new_state": "OFF",
             },
+            "COMPRESSOR_STARTED": {
+                "operation": "PUMP",
+                "payload_field": "compressor",
+                "expected_state": "ON",
+                "new_state": "ON",
+            },
+            "COMPRESSOR_STOPPED": {
+                "operation": "PUMP",
+                "payload_field": "compressor",
+                "expected_state": "OFF",
+                "new_state": "OFF",
+            },
+            "STEPPER_STARTED": {
+                "operation": "PUMP",
+                "payload_field": "stepper",
+                "expected_state": "ON",
+                "new_state": "ON",
+            },
+            "STEPPER_STOPPED": {
+                "operation": "PUMP",
+                "payload_field": "stepper",
+                "expected_state": "OFF",
+                "new_state": "OFF",
+            },
         }
 
         # =====================================================
@@ -2129,7 +2163,13 @@ class MQTTService:
                         # PUMP / MOTOR STATE
                         # -------------------------------------
 
-                        if asset_type in {"PUMP", "MOTOR"}:
+                        if asset_type in {
+                            "PUMP",
+                            "MOTOR",
+                            "COMPRESSOR",
+                            "STEPPER",
+                            "STEPPER_MOTOR",
+                        }:
 
                             operation = "PUMP"
 
@@ -2225,10 +2265,28 @@ class MQTTService:
                 # 12. HANDLE LEGACY EQUIPMENT EVENTS
                 # =============================================
 
-                elif event in {"ASSET_STATUS", "MOTOR_STATUS"} and equipment:
+                elif (
+                    event
+                    in {
+                        "ASSET_STATUS",
+                        "MOTOR_STATUS",
+                        "COMPRESSOR_STATUS",
+                        "STEPPER_STATUS",
+                    }
+                    and equipment
+                ):
                     state = str(data.get("state") or "").strip().upper()
                     pump = (
-                        str(data.get("pump") or data.get("motor") or "").strip().upper()
+                        str(
+                            data.get("pump")
+                            or data.get("motor")
+                            or data.get("compressor")
+                            or data.get("stepper")
+                            or data.get("stepper_motor")
+                            or ""
+                        )
+                        .strip()
+                        .upper()
                     )
                     contactor_present = "contactor" in data
                     contactor = str(data.get("contactor") or "").strip().upper()

@@ -250,4 +250,8 @@ MQTT_CLIENT_ID = config(
 # MQTT MANUAL EXECUTION ACK HISTORY
 # ==========================================================
 
-MQTT_ACK_MANUAL_HISTORY_TEST = True
+MQTT_ACK_MANUAL_HISTORY_TEST = config(
+    "MQTT_ACK_MANUAL_HISTORY_TEST",
+    default=False,
+    cast=bool,
+)

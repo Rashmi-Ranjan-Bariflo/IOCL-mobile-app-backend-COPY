@@ -37,7 +37,8 @@ from .serializers import (
     EquipmentOnOffSerializer,
     EquipmentSerializer,
     EquipmentTypeSerializer,
-    MotorOnSerializer
+    MotorOnSerializer,
+    StepperMotorOnSerializer,
 )
 
 logger = logging.getLogger(__name__)
@@ -583,6 +584,16 @@ def _telemetry_reports_active_or_fault(reported):
     reported_output = str(reported.get("reported_output_state") or "").strip().upper()
     pump = str(reported.get("pump") or payload.get("pump") or "").strip().upper()
     motor = str(reported.get("motor") or payload.get("motor") or "").strip().upper()
+    compressor = str(
+        reported.get("compressor") or payload.get("compressor") or ""
+    ).strip().upper()
+    stepper = str(
+        reported.get("stepper")
+        or payload.get("stepper")
+        or reported.get("stepper_motor")
+        or payload.get("stepper_motor")
+        or ""
+    ).strip().upper()
     valve = str(reported.get("valve") or payload.get("valve") or "").strip().upper()
     contactor = str(
         reported.get("contactor") or payload.get("contactor") or ""
@@ -593,6 +604,8 @@ def _telemetry_reports_active_or_fault(reported):
         or reported_state in {"ON", "STARTING", "RUNNING", "OPEN", "OPENING", "FAULT"}
         or pump == "ON"
         or motor == "ON"
+        or compressor == "ON"
+        or stepper == "ON"
         or valve in {"ON", "OPEN"}
         or contactor == "ON"
         or payload.get("fault_active") is True
@@ -660,7 +673,13 @@ def _db_fresh_off_telemetry_timestamp(controller_id, asset_id, after_ts, max_age
     payload = latest_status.parsed_payload
     state = str(payload.get("state") or "").strip().upper()
     output = str(
-        payload.get("pump") or payload.get("motor") or payload.get("valve") or ""
+        payload.get("pump")
+        or payload.get("motor")
+        or payload.get("compressor")
+        or payload.get("stepper")
+        or payload.get("stepper_motor")
+        or payload.get("valve")
+        or ""
     ).strip().upper()
     contactor = str(payload.get("contactor") or "").strip().upper()
     if (
@@ -2108,7 +2127,7 @@ class ValveOnView(APIView):
             pending_key=pending_key,
             pending_off_key=pending_off_key,
             on_sent_at=on_sent_at,
-            timeout_seconds=3,
+            timeout_seconds=6,
         )
 
         physical_state_confirmed = execution is not None
@@ -2871,7 +2890,7 @@ class ValveOffView(APIView):
             config=config,
             open_log=open_log,
             off_sent_at=off_sent_at,
-            timeout_seconds=3,
+            timeout_seconds=6,
         )
 
         logger.info(
@@ -3155,9 +3174,25 @@ class ValveOffView(APIView):
 # ==========================================================
 
 
-class MotorOnView(APIView):
+class _BasePumpStyleOnView(APIView):
+    """Shared pump-style ENABLE -> ON MQTT workflow for motors/pumps, compressors, and steppers."""
 
     permission_classes = [IsAuthenticated]
+    serializer_class = EquipmentOnOffSerializer
+    allowed_type_keywords = ("motor", "pump")
+    invalid_type_detail = "This equipment is not a Motor/Pump."
+    asset_title = "Motor"
+    asset_lower = "motor"
+    asset_upper = "MOTOR"
+
+    def _build_on_payload(self, asset_id, validated_data):
+        return {
+            "asset_id": asset_id,
+            "command": "ON",
+        }
+
+    def _extra_on_response_data(self, validated_data):
+        return {}
 
     def post(self, request, equipment_id):
 
@@ -3183,17 +3218,17 @@ class MotorOnView(APIView):
 
         equipment_type = equipment.equipment_type.name.lower()
 
-        if "motor" not in equipment_type and "pump" not in equipment_type:
+        if not any(kw in equipment_type for kw in self.allowed_type_keywords):
 
             return Response(
                 {
                     "success": False,
-                    "detail": "This equipment is not a Motor/Pump.",
+                    "detail": self.invalid_type_detail,
                 },
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        serializer = EquipmentOnOffSerializer(data=request.data)
+        serializer = self.serializer_class(data=request.data)
 
         serializer.is_valid(raise_exception=True)
 
@@ -3277,7 +3312,8 @@ class MotorOnView(APIView):
                     {
                         "success": False,
                         "detail": (
-                            f"Motor is unavailable due to " f"{config.status} status."
+                            f"{self.asset_title} is unavailable due to "
+                            f"{config.status} status."
                         ),
                         "data": {
                             "config_id": config.id,
@@ -3305,7 +3341,7 @@ class MotorOnView(APIView):
                 return Response(
                     {
                         "success": False,
-                        "detail": "Motor is already ON.",
+                        "detail": f"{self.asset_title} is already ON.",
                         "data": {
                             "config_id": config.id,
                             "log_id": (existing_log.id if existing_log else None),
@@ -3322,7 +3358,7 @@ class MotorOnView(APIView):
                         "success": False,
                         "detail": (
                             "An unfinished manual execution "
-                            "record already exists for this motor."
+                            f"record already exists for this {self.asset_lower}."
                         ),
                         "data": {
                             "log_id": existing_log.id,
@@ -3347,7 +3383,7 @@ class MotorOnView(APIView):
                     {
                         "success": False,
                         "detail": (
-                            "Manual motor operation is unavailable "
+                            f"Manual {self.asset_lower} operation is unavailable "
                             "while an automatic batch is active."
                         ),
                     },
@@ -3487,7 +3523,8 @@ class MotorOnView(APIView):
                         {
                             "success": False,
                             "detail": (
-                                "A motor command is already " "pending confirmation."
+                                f"A {self.asset_lower} command is already "
+                                "pending confirmation."
                             ),
                             "data": {
                                 "request_id": existing_pending.get("request_id"),
@@ -3508,14 +3545,15 @@ class MotorOnView(APIView):
             except Exception:
 
                 logger.exception(
-                    "Failed to prepare motor command | Asset: %s",
+                    "Failed to prepare %s command | Asset: %s",
+                    self.asset_lower,
                     asset_id,
                 )
 
                 return Response(
                     {
                         "success": False,
-                        "detail": ("Unable to prepare motor command."),
+                        "detail": (f"Unable to prepare {self.asset_lower} command."),
                     },
                     status=status.HTTP_503_SERVICE_UNAVAILABLE,
                 )
@@ -3567,7 +3605,8 @@ class MotorOnView(APIView):
                         {
                             "success": False,
                             "detail": (
-                                "Motor start request was cancelled " "before ENABLE."
+                                f"{self.asset_title} start request was cancelled "
+                                "before ENABLE."
                             ),
                         },
                         status=status.HTTP_409_CONFLICT,
@@ -3611,7 +3650,8 @@ class MotorOnView(APIView):
                     )
 
             logger.info(
-                "MOTOR ENABLE COMMAND QUEUED | " "Asset: %s | Request ID: %s",
+                "%s ENABLE COMMAND QUEUED | Asset: %s | Request ID: %s",
+                self.asset_upper,
                 asset_id,
                 request_id,
             )
@@ -3819,10 +3859,9 @@ class MotorOnView(APIView):
                     timeout=15,
                 )
 
-                on_payload = {
-                    "asset_id": asset_id,
-                    "command": "ON",
-                }
+                on_payload = self._build_on_payload(
+                    asset_id, serializer.validated_data
+                )
 
                 subscriber_count = publish_mqtt_command(
                     topic=command_topic,
@@ -3847,7 +3886,8 @@ class MotorOnView(APIView):
                     )
 
             logger.info(
-                "MOTOR ON COMMAND QUEUED | " "Asset: %s | Request ID: %s",
+                "%s ON COMMAND QUEUED | Asset: %s | Request ID: %s",
+                self.asset_upper,
                 asset_id,
                 request_id,
             )
@@ -4012,9 +4052,10 @@ class MotorOnView(APIView):
         config.refresh_from_db()
 
         logger.info(
-            "MOTOR ON ACK ACCEPTED | "
+            "%s ON ACK ACCEPTED | "
             "Config: %s | Asset: %s | "
             "User: %s | Request ID: %s",
+            self.asset_upper,
             config.id,
             asset_id,
             request.user.id,
@@ -4062,7 +4103,7 @@ class MotorOnView(APIView):
             pending_key=pending_key,
             pending_off_key=pending_off_key,
             on_sent_at=on_sent_at,
-            timeout_seconds=3,
+            timeout_seconds=6,
         )
 
         physical_state_confirmed = execution is not None
@@ -4070,7 +4111,9 @@ class MotorOnView(APIView):
         return Response(
             {
                 "success": True,
-                "message": ("Motor ON command acknowledged by the controller."),
+                "message": (
+                    f"{self.asset_title} ON command acknowledged by the controller."
+                ),
                 "data": {
                     "request_id": request_id,
                     "config_id": config.id,
@@ -4102,6 +4145,7 @@ class MotorOnView(APIView):
                         "ENABLE",
                         "ON",
                     ],
+                    **self._extra_on_response_data(serializer.validated_data),
                     "controller_timestamp": on_ack.get(
                         "controller_timestamp"
                     ),  # diagnostic only
@@ -4333,9 +4377,51 @@ class MotorOnView(APIView):
         return _read_controller_availability(controller_id)
 
 
-class MotorOffView(APIView):
+class MotorOnView(_BasePumpStyleOnView):
+    """Turn ON a Motor/Pump via ENABLE -> ON MQTT sequence."""
+
+
+class CompressorOnView(_BasePumpStyleOnView):
+    """Turn ON a Compressor via ENABLE -> ON MQTT sequence."""
+
+    allowed_type_keywords = ("compressor",)
+    invalid_type_detail = "This equipment is not a Compressor."
+    asset_title = "Compressor"
+    asset_lower = "compressor"
+    asset_upper = "COMPRESSOR"
+
+
+class StepperMotorOnView(_BasePumpStyleOnView):
+    """Turn ON a Stepper Motor via ENABLE -> ON MQTT sequence with delay_us."""
+
+    serializer_class = StepperMotorOnSerializer
+    allowed_type_keywords = ("stepper", "motor")
+    invalid_type_detail = "This equipment is not a Stepper Motor."
+    asset_title = "Stepper Motor"
+    asset_lower = "stepper motor"
+    asset_upper = "STEPPER_MOTOR"
+
+    def _build_on_payload(self, asset_id, validated_data):
+        return {
+            "asset_id": asset_id,
+            "command": "ON",
+            "delay_us": validated_data["delay_us"],
+        }
+
+    def _extra_on_response_data(self, validated_data):
+        return {"delay_us": validated_data["delay_us"]}
+
+
+class _BasePumpStyleOffView(APIView):
+    """Shared pump-style OFF MQTT workflow for motors/pumps and compressors."""
 
     permission_classes = [IsAuthenticated]
+    allowed_type_keywords = ("motor", "pump")
+    invalid_type_detail = "This equipment is not a Motor/Pump."
+    asset_title = "Motor"
+    asset_lower = "motor"
+    asset_upper = "MOTOR"
+    telemetry_output_label = "pump"
 
     def post(self, request, equipment_id):
 
@@ -4359,12 +4445,12 @@ class MotorOffView(APIView):
 
         equipment_type = equipment.equipment_type.name.lower()
 
-        if "motor" not in equipment_type and "pump" not in equipment_type:
+        if not any(kw in equipment_type for kw in self.allowed_type_keywords):
 
             return Response(
                 {
                     "success": False,
-                    "detail": "This equipment is not a Motor/Pump.",
+                    "detail": self.invalid_type_detail,
                 },
                 status=status.HTTP_400_BAD_REQUEST,
             )
@@ -4380,7 +4466,7 @@ class MotorOffView(APIView):
             return Response(
                 {
                     "success": False,
-                    "detail": "stage_id is required for Motor OFF.",
+                    "detail": f"stage_id is required for {self.asset_title} OFF.",
                 },
                 status=status.HTTP_400_BAD_REQUEST,
             )
@@ -4631,7 +4717,8 @@ class MotorOffView(APIView):
         if not subscriber_count:
 
             logger.error(
-                "MOTOR OFF FAILED | " "Asset: %s | MQTT worker unavailable",
+                "%s OFF FAILED | Asset: %s | MQTT worker unavailable",
+                self.asset_upper,
                 asset_id,
             )
 
@@ -4662,9 +4749,10 @@ class MotorOffView(APIView):
             )
 
         logger.info(
-            "MOTOR OFF COMMAND QUEUED | "
+            "%s OFF COMMAND QUEUED | "
             "Equipment: %s | Asset: %s | "
             "Topic: %s | Request ID: %s",
+            self.asset_upper,
             equipment.id,
             asset_id,
             command_topic,
@@ -4806,7 +4894,8 @@ class MotorOffView(APIView):
                 )
 
             logger.warning(
-                "MOTOR OFF REJECTED | " "Controller: %s | Asset: %s | Reason: %s",
+                "%s OFF REJECTED | Controller: %s | Asset: %s | Reason: %s",
+                self.asset_upper,
                 controller_id,
                 asset_id,
                 off_ack.get("reason"),
@@ -4818,7 +4907,16 @@ class MotorOffView(APIView):
                 if isinstance(reported, dict) and isinstance(reported.get("payload"), dict)
                 else {}
             )
-            reported_pump = str(reported_payload.get("pump") or "").strip().upper() or None
+            reported_pump = (
+                str(
+                    reported_payload.get(self.telemetry_output_label)
+                    or reported_payload.get("pump")
+                    or ""
+                )
+                .strip()
+                .upper()
+                or None
+            )
             reported_contactor = (
                 str(reported_payload.get("contactor") or "").strip().upper() or None
             )
@@ -4826,7 +4924,10 @@ class MotorOffView(APIView):
             if off_ack.get("reason"):
                 detail = f"Controller rejected OFF command ({off_ack.get('reason')})."
             if reported_pump == "OFF" and reported_contactor == "OFF":
-                detail += " Live telemetry reports pump and contactor are already OFF."
+                detail += (
+                    f" Live telemetry reports {self.telemetry_output_label} "
+                    "and contactor are already OFF."
+                )
 
             return Response(
                 {
@@ -4875,13 +4976,14 @@ class MotorOffView(APIView):
             config=config,
             open_log=open_log,
             off_sent_at=off_sent_at,
-            timeout_seconds=3,
+            timeout_seconds=6,
         )
 
         logger.info(
-            "MOTOR OFF ACK ACCEPTED | "
+            "%s OFF ACK ACCEPTED | "
             "Config: %s | Asset: %s | "
             "Status: %s | Request ID: %s",
+            self.asset_upper,
             config.id,
             asset_id,
             off_ack.get("status"),
@@ -4891,7 +4993,10 @@ class MotorOffView(APIView):
         return Response(
             {
                 "success": True,
-                "message": ("Motor OFF command acknowledged " "by the controller."),
+                "message": (
+                    f"{self.asset_title} OFF command acknowledged "
+                    "by the controller."
+                ),
                 "data": {
                     "request_id": request_id,
                     "config_id": config.id,
@@ -5152,6 +5257,32 @@ class MotorOffView(APIView):
 
     def _get_controller_availability(self, controller_id):
         return _read_controller_availability(controller_id)
+
+
+class MotorOffView(_BasePumpStyleOffView):
+    """Turn OFF a Motor/Pump via OFF MQTT command and wait for physical confirmation."""
+
+
+class CompressorOffView(_BasePumpStyleOffView):
+    """Turn OFF a Compressor via OFF MQTT command and wait for physical confirmation."""
+
+    allowed_type_keywords = ("compressor",)
+    invalid_type_detail = "This equipment is not a Compressor."
+    asset_title = "Compressor"
+    asset_lower = "compressor"
+    asset_upper = "COMPRESSOR"
+    telemetry_output_label = "compressor"
+
+
+class StepperMotorOffView(_BasePumpStyleOffView):
+    """Turn OFF a Stepper Motor via OFF MQTT command and wait for physical confirmation."""
+
+    allowed_type_keywords = ("stepper", "motor")
+    invalid_type_detail = "This equipment is not a Stepper Motor."
+    asset_title = "Stepper Motor"
+    asset_lower = "stepper motor"
+    asset_upper = "STEPPER_MOTOR"
+    telemetry_output_label = "stepper"
 
 
 # ==========================================================
@@ -5959,7 +6090,8 @@ class EquipmentManualExecutionByEquipmentView(APIView):
         )
 
         logs = (
-            EquipmentManualExecution.objects.select_related(
+            _physical_manual_executions()
+            .select_related(
                 "equipment",
                 "equipment__equipment_type",
                 "stage",

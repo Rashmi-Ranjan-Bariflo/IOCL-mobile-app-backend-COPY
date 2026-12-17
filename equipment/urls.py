@@ -3,6 +3,8 @@ from .views import (
     AssetDetailsByIdAPIView,
     CoagulantDosingMotorOffView,
     CoagulantDosingMotorOnView,
+    CompressorOffView,
+    CompressorOnView,
     EquipmentManualExecutionByEquipmentView,
     EquipmentTypeListCreateView,
     EquipmentTypeDetailView,
@@ -16,6 +18,8 @@ from .views import (
     LevelSensorOnView,
     MergeManualDurationView,
     StageSensorListView,
+    StepperMotorOffView,
+    StepperMotorOnView,
     ValveOnView,
     ValveOffView,
     MotorOnView,
@@ -40,6 +44,12 @@ urlpatterns = [
     # Motor
     path("pump/<int:equipment_id>/on/", MotorOnView.as_view(),),
     path("pump/<int:equipment_id>/off/", MotorOffView.as_view(),),
+    # Compressor
+    path("compressor/<int:equipment_id>/on/", CompressorOnView.as_view(), name="compressor-on",),
+    path("compressor/<int:equipment_id>/off/", CompressorOffView.as_view(), name="compressor-off",),
+    # Stepper Motor
+    path("stepper-motor/<int:equipment_id>/on/", StepperMotorOnView.as_view(), name="stepper-motor-on",),
+    path("stepper-motor/<int:equipment_id>/off/", StepperMotorOffView.as_view(), name="stepper-motor-off",),
 
     path("motor/on/",MixingMotorOnAPIView.as_view(),name="motor-on"),
     path("motor/off/",MixingMotorOffAPIView.as_view(),name="motor-off"),

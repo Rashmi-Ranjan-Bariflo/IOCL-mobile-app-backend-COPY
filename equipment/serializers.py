@@ -246,3 +246,13 @@ class MotorOnSerializer(serializers.Serializer):
     equipment_id = serializers.IntegerField()
     voltage = serializers.FloatField(min_value=0.1)
     duration_sec = serializers.IntegerField(min_value=1)
+
+
+class StepperMotorOnSerializer(EquipmentOnOffSerializer):
+    """Validate stage_id and optional step delay_us (microseconds) for stepper ON."""
+
+    delay_us = serializers.IntegerField(
+        required=False,
+        default=938,
+        min_value=1,
+    )
