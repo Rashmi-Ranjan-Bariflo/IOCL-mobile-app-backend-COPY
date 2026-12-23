@@ -1757,6 +1757,7 @@ class MQTTService:
                 or asset.get("stepper_motor")
                 or ""
             ).strip().upper()
+            valve_output = str(asset.get("valve") or "").strip().upper()
             contactor = str(asset.get("contactor") or "").strip().upper()
             level_state = str(asset.get("level") or "").strip().upper()
             enabled_flag = asset.get("enabled")
@@ -1765,10 +1766,10 @@ class MQTTService:
                 reported_output_state = "ON"
             elif output == contactor == "OFF" and state in {"OFF", "IDLE", "STOPPED"}:
                 reported_output_state = "OFF"
-            elif not output and not contactor and ("enabled" in asset or level_state):
-                if enabled_flag is True:
+            elif not output and not contactor and (valve_output or "enabled" in asset or level_state):
+                if valve_output in {"ON", "OPEN"} or (not valve_output and enabled_flag is True):
                     reported_output_state = "ON"
-                elif enabled_flag is False or level_state == "DISABLED":
+                elif valve_output in {"OFF", "CLOSE", "CLOSED"} or enabled_flag is False or level_state == "DISABLED":
                     reported_output_state = "OFF"
             cache.set(
                 key,

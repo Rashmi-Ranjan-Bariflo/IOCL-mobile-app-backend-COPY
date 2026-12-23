@@ -540,6 +540,165 @@ def _initialize_manual_configuration(stage, equipment):
     )
 
 
+def _asset_enabled_cache_key(controller_id, asset_id):
+    return f"manual:asset_enabled:{str(controller_id or '').strip().casefold()}:{str(asset_id or '').strip().casefold()}"
+
+
+def _get_fresh_reported_state(controller_id, asset_id, max_age_seconds=20):
+    from django.core.cache import cache
+
+    controller_code = str(controller_id or "").strip().casefold()
+    asset_code = str(asset_id or "").strip().casefold()
+    if not controller_code or not asset_code:
+        return None
+    reported = cache.get(f"mqtt_reported_state:{controller_code}:{asset_code}")
+    if not isinstance(reported, dict):
+        return None
+    received_ts = reported.get("received_timestamp")
+    if isinstance(received_ts, (int, float)):
+        if timezone.now().timestamp() - received_ts > max_age_seconds:
+            return None
+    return reported
+
+
+def _get_stage_controller_equipment_entries(stage, controller_id, type_keyword):
+    """Return (equipment, config_or_none) pairs belonging to stage's active controller."""
+    controller_code = str(controller_id or "").strip().casefold()
+    configs = list(
+        StageEquipmentConfig.objects.select_related("equipment", "equipment__equipment_type")
+        .filter(
+            stage=stage,
+            is_active=True,
+            equipment__is_active=True,
+            equipment__equipment_type__name__icontains=type_keyword,
+        )
+    )
+    entries_by_eq_id = {cfg.equipment_id: (cfg.equipment, cfg) for cfg in configs}
+    if controller_code:
+        prefix = f"{controller_code}_"
+        extra_eqs = (
+            stage.equipments.select_related("equipment_type")
+            .filter(
+                is_active=True,
+                equipment_type__name__icontains=type_keyword,
+                code__istartswith=prefix,
+            )
+            .exclude(id__in=entries_by_eq_id.keys())
+        )
+        for eq in extra_eqs:
+            cfg = StageEquipmentConfig.objects.filter(stage=stage, equipment=eq).first()
+            entries_by_eq_id[eq.id] = (eq, cfg)
+    return list(entries_by_eq_id.values())
+
+
+def _is_valve_currently_active(stage, eq, config, controller_id):
+    from django.core.cache import cache
+
+    controller_code = str(controller_id or "").strip().casefold()
+    asset_code = str(eq.code or "").strip().casefold()
+    if config and config.current_state == "ON":
+        return True
+    if EquipmentManualExecution.objects.filter(
+        stage=stage,
+        equipment=eq,
+        action="ON",
+        ended_at__isnull=True,
+    ).exists():
+        return True
+    if cache.get(_asset_enabled_cache_key(controller_id, eq.code)) is True:
+        return True
+    if controller_code and asset_code and cache.get(f"mqtt_pending:{controller_code}:{asset_code}"):
+        return True
+    reported = _get_fresh_reported_state(controller_id, eq.code)
+    if reported:
+        if reported.get("enabled") is True or str(reported.get("reported_output_state") or "").upper() == "ON":
+            return True
+        if str(reported.get("reported_state") or "").strip().upper() in {"ON", "OPEN", "RUNNING", "ENABLED"}:
+            return True
+    return False
+
+
+def _find_other_active_valve(stage, equipment, controller_id):
+    """Return (other_equipment, other_config) if another valve on the stage is active/ON."""
+    for other_eq, other_cfg in _get_stage_controller_equipment_entries(stage, controller_id, "valve"):
+        if other_eq.id == equipment.id:
+            continue
+        if _is_valve_currently_active(stage, other_eq, other_cfg, controller_id):
+            return other_eq, other_cfg
+    return None
+
+
+def _ensure_compressor_valve_interlock(stage, controller_id):
+    """Require exactly one active valve before enabling/starting a compressor when stage has valves."""
+    valve_entries = _get_stage_controller_equipment_entries(stage, controller_id, "valve")
+    if not valve_entries:
+        return None
+    active_valves = [
+        (eq, cfg)
+        for eq, cfg in valve_entries
+        if _is_valve_currently_active(stage, eq, cfg, controller_id)
+    ]
+    if len(active_valves) == 0:
+        return Response(
+            {
+                "success": False,
+                "detail": "Enable a valve first before enabling or starting the compressor.",
+                "data": {
+                    "error_code": "VALVE_INTERLOCK_REQUIRED",
+                    "stage_id": stage.id,
+                    "controller_id": controller_id,
+                    "active_valves": [],
+                },
+            },
+            status=status.HTTP_409_CONFLICT,
+        )
+    if len(active_valves) > 1:
+        return Response(
+            {
+                "success": False,
+                "detail": "Only one valve can run at a time. Disable extra active valves first.",
+                "data": {
+                    "error_code": "VALVE_MUTUAL_EXCLUSION",
+                    "stage_id": stage.id,
+                    "controller_id": controller_id,
+                    "active_valves": [
+                        {"id": eq.id, "name": eq.name, "code": eq.code}
+                        for eq, _ in active_valves
+                    ],
+                },
+            },
+            status=status.HTTP_409_CONFLICT,
+        )
+    return None
+
+
+def _has_running_compressor_on_stage(stage, controller_id):
+    """Return (comp_eq, comp_cfg) if any compressor in stage is currently running."""
+    for comp_eq, comp_cfg in _get_stage_controller_equipment_entries(stage, controller_id, "compressor"):
+        if comp_cfg and comp_cfg.current_state == "ON":
+            return comp_eq, comp_cfg
+        if EquipmentManualExecution.objects.filter(
+            stage=stage,
+            equipment=comp_eq,
+            action="ON",
+            ended_at__isnull=True,
+        ).exists():
+            return comp_eq, comp_cfg
+        reported = _get_fresh_reported_state(controller_id, comp_eq.code)
+        if reported:
+            payload = reported.get("payload") if isinstance(reported.get("payload"), dict) else {}
+            if (
+                str(reported.get("reported_state") or "").strip().upper() == "RUNNING"
+                or (
+                    str(payload.get("compressor") or "").strip().upper() == "ON"
+                    and str(payload.get("contactor") or "").strip().upper() == "ON"
+                    and str(reported.get("reported_state") or "").strip().upper() != "FAULT"
+                )
+            ):
+                return comp_eq, comp_cfg
+    return None
+
+
 def _known_no_start_rejection(phase, payload):
     ack = payload.get("ack") if isinstance(payload, dict) else None
     return (
@@ -1444,6 +1603,30 @@ class ValveOnView(APIView):
                             "reconciliation_required": True,
                             "physical_state_confirmed": False,
                             "on_command_sent": False,
+                        },
+                    },
+                    status=status.HTTP_409_CONFLICT,
+                )
+
+            blocking_valve = _find_other_active_valve(stage, equipment, controller_id)
+            if blocking_valve:
+                other_eq, other_cfg = blocking_valve
+                return Response(
+                    {
+                        "success": False,
+                        "detail": (
+                            f"Only one valve can run at a time. Disable or turn OFF "
+                            f"{other_eq.name} ({other_eq.code}) first."
+                        ),
+                        "data": {
+                            "error_code": "VALVE_MUTUAL_EXCLUSION",
+                            "stage_id": stage.id,
+                            "blocking_valve": {
+                                "id": other_eq.id,
+                                "name": other_eq.name,
+                                "code": other_eq.code,
+                                "current_state": other_cfg.current_state if other_cfg else None,
+                            },
                         },
                     },
                     status=status.HTTP_409_CONFLICT,
@@ -2550,6 +2733,31 @@ class ValveOffView(APIView):
                 if duplicate_response is not None:
                     return duplicate_response
 
+                if not _find_other_active_valve(stage, equipment, controller_id):
+                    running_comp = _has_running_compressor_on_stage(stage, controller_id)
+                    if running_comp:
+                        comp_eq, comp_cfg = running_comp
+                        return Response(
+                            {
+                                "success": False,
+                                "detail": (
+                                    f"Cannot turn OFF valve while compressor {comp_eq.name} "
+                                    f"({comp_eq.code}) is running. Turn OFF the compressor first."
+                                ),
+                                "data": {
+                                    "error_code": "COMPRESSOR_ACTIVE",
+                                    "stage_id": stage.id,
+                                    "blocking_compressor": {
+                                        "id": comp_eq.id,
+                                        "name": comp_eq.name,
+                                        "code": comp_eq.code,
+                                        "current_state": comp_cfg.current_state if comp_cfg else None,
+                                    },
+                                },
+                            },
+                            status=status.HTTP_409_CONFLICT,
+                        )
+
                 if controller_status == "OFFLINE":
                     logger.warning(
                         "OFF NOT DISPATCHED | Controller offline | Asset: %s",
@@ -3194,6 +3402,217 @@ class _BasePumpStyleOnView(APIView):
     def _extra_on_response_data(self, validated_data):
         return {}
 
+    def _validate_stage_interlocks(self, stage, equipment, controller_id):
+        return None
+
+    def _should_skip_enable(self, controller_id, asset_id):
+        return False
+
+    def _execute_enable_step(
+        self,
+        *,
+        stage,
+        equipment,
+        config,
+        controller_id,
+        asset_id,
+        pending_key,
+        pending_off_key,
+        enable_ack_key,
+        command_topic,
+        request_id,
+    ):
+        from django.core.cache import cache
+
+        enable_payload = {
+            "asset_id": asset_id,
+            "command": "ENABLE",
+        }
+
+        try:
+
+            with transaction.atomic():
+
+                config = StageEquipmentConfig.objects.select_for_update().get(
+                    id=config.id
+                )
+
+                current_pending = cache.get(pending_key)
+
+                if (
+                    not isinstance(current_pending, dict)
+                    or current_pending.get("request_id") != request_id
+                ):
+
+                    return None, Response(
+                        {
+                            "success": False,
+                            "detail": ("Pending ON command is no longer valid."),
+                        },
+                        status=status.HTTP_409_CONFLICT,
+                    )
+
+                if (
+                    current_pending.get("superseded_by_off")
+                    or cache.get(pending_off_key)
+                    or _unresolved_asset_commands(stage, equipment).exists()
+                    or not config.is_active
+                    or config.status != "ACTIVE"
+                    or config.current_state != "OFF"
+                ):
+
+                    self._release_pending(
+                        pending_key,
+                        request_id,
+                        config.id,
+                    )
+
+                    return None, Response(
+                        {
+                            "success": False,
+                            "detail": (
+                                f"{self.asset_title} start request was cancelled "
+                                "before ENABLE."
+                            ),
+                        },
+                        status=status.HTTP_409_CONFLICT,
+                    )
+
+                enable_sent_at = timezone.now()
+
+                current_pending.update(
+                    {
+                        "phase": "ENABLE_SENT",
+                        "enable_sent_at": (enable_sent_at.isoformat()),
+                    }
+                )
+
+                cache.set(
+                    pending_key,
+                    current_pending,
+                    timeout=15,
+                )
+
+                subscriber_count = publish_mqtt_command(
+                    topic=command_topic,
+                    payload=json.dumps(enable_payload),
+                    qos=1,
+                )
+
+                if not subscriber_count:
+
+                    self._release_pending(
+                        pending_key,
+                        request_id,
+                        config.id,
+                    )
+
+                    return None, Response(
+                        {
+                            "success": False,
+                            "detail": ("MQTT worker is not available."),
+                        },
+                        status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    )
+
+            logger.info(
+                "%s ENABLE COMMAND QUEUED | Asset: %s | Request ID: %s",
+                self.asset_upper,
+                asset_id,
+                request_id,
+            )
+
+        except Exception:
+
+            logger.exception(
+                "ENABLE publish failed | Asset: %s",
+                asset_id,
+            )
+
+            return None, Response(
+                {
+                    "success": False,
+                    "detail": ("ENABLE command delivery is uncertain."),
+                    "data": {
+                        "request_id": request_id,
+                        "command_status": "UNKNOWN",
+                    },
+                },
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
+        enable_ack = self._wait_for_ack(
+            cache_key=enable_ack_key,
+            controller_id=controller_id,
+            asset_id=asset_id,
+            stage_id=stage.id,
+            command="ENABLE",
+            sent_at=enable_sent_at,
+            timeout_seconds=5,
+        )
+
+        if not enable_ack:
+
+            cleared = self._release_pending(
+                pending_key,
+                request_id,
+                config.id,
+                enable_only=True,
+            )
+            availability = self._get_controller_availability(controller_id)
+
+            return None, Response(
+                {
+                    "success": False,
+                    "detail": (
+                        "Equipment is not responding. Please check the power "
+                        "supply and network connection. ON command was not sent."
+                    ),
+                    "data": {
+                        "request_id": request_id,
+                        "config_id": config.id,
+                        "equipment_id": equipment.id,
+                        "equipment_code": asset_id,
+                        "action": "ON",
+                        "controller_status": (
+                            "UNRESPONSIVE" if availability == "ONLINE" else availability
+                        ),
+                        "error_code": "ENABLE_ACK_TIMEOUT",
+                        "command_status": "ENABLE_TIMEOUT",
+                        "enable_acknowledged": False,
+                        "on_command_sent": False,
+                        "pending_command_cleared": cleared,
+                        "power_loss_confirmed": False,
+                        "physical_state_confirmed": False,
+                    },
+                },
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
+        if not enable_ack.get("accepted"):
+
+            self._release_pending(
+                pending_key,
+                request_id,
+                config.id,
+            )
+
+            return None, Response(
+                {
+                    "success": False,
+                    "detail": ("Controller rejected ENABLE command."),
+                    "data": enable_ack,
+                },
+                status=status.HTTP_409_CONFLICT,
+            )
+
+        logger.info(
+            "ENABLE ACK ACCEPTED | " "Asset: %s | Request ID: %s",
+            asset_id,
+            request_id,
+        )
+        return enable_ack, None
+
     def post(self, request, equipment_id):
 
         import uuid
@@ -3420,6 +3839,12 @@ class _BasePumpStyleOnView(APIView):
                     status=status.HTTP_409_CONFLICT,
                 )
 
+            interlock_error = self._validate_stage_interlocks(
+                stage, equipment, controller_id
+            )
+            if interlock_error is not None:
+                return interlock_error
+
             pending_data = {
                 "request_id": request_id,
                 "equipment_id": equipment.id,
@@ -3558,193 +3983,24 @@ class _BasePumpStyleOnView(APIView):
                     status=status.HTTP_503_SERVICE_UNAVAILABLE,
                 )
 
-        enable_payload = {
-            "asset_id": asset_id,
-            "command": "ENABLE",
-        }
-
-        try:
-
-            with transaction.atomic():
-
-                config = StageEquipmentConfig.objects.select_for_update().get(
-                    id=config.id
-                )
-
-                current_pending = cache.get(pending_key)
-
-                if (
-                    not isinstance(current_pending, dict)
-                    or current_pending.get("request_id") != request_id
-                ):
-
-                    return Response(
-                        {
-                            "success": False,
-                            "detail": ("Pending ON command is no longer valid."),
-                        },
-                        status=status.HTTP_409_CONFLICT,
-                    )
-
-                if (
-                    current_pending.get("superseded_by_off")
-                    or cache.get(pending_off_key)
-                    or _unresolved_asset_commands(stage, equipment).exists()
-                    or not config.is_active
-                    or config.status != "ACTIVE"
-                    or config.current_state != "OFF"
-                ):
-
-                    self._release_pending(
-                        pending_key,
-                        request_id,
-                        config.id,
-                    )
-
-                    return Response(
-                        {
-                            "success": False,
-                            "detail": (
-                                f"{self.asset_title} start request was cancelled "
-                                "before ENABLE."
-                            ),
-                        },
-                        status=status.HTTP_409_CONFLICT,
-                    )
-
-                enable_sent_at = timezone.now()
-
-                current_pending.update(
-                    {
-                        "phase": "ENABLE_SENT",
-                        "enable_sent_at": (enable_sent_at.isoformat()),
-                    }
-                )
-
-                cache.set(
-                    pending_key,
-                    current_pending,
-                    timeout=15,
-                )
-
-                subscriber_count = publish_mqtt_command(
-                    topic=command_topic,
-                    payload=json.dumps(enable_payload),
-                    qos=1,
-                )
-
-                if not subscriber_count:
-
-                    self._release_pending(
-                        pending_key,
-                        request_id,
-                        config.id,
-                    )
-
-                    return Response(
-                        {
-                            "success": False,
-                            "detail": ("MQTT worker is not available."),
-                        },
-                        status=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    )
-
-            logger.info(
-                "%s ENABLE COMMAND QUEUED | Asset: %s | Request ID: %s",
-                self.asset_upper,
-                asset_id,
-                request_id,
+        skip_enable = self._should_skip_enable(controller_id, asset_id)
+        if skip_enable:
+            enable_ack = {"status": "ALREADY_ENABLED", "accepted": True}
+        else:
+            enable_ack, enable_err = self._execute_enable_step(
+                stage=stage,
+                equipment=equipment,
+                config=config,
+                controller_id=controller_id,
+                asset_id=asset_id,
+                pending_key=pending_key,
+                pending_off_key=pending_off_key,
+                enable_ack_key=enable_ack_key,
+                command_topic=command_topic,
+                request_id=request_id,
             )
-
-        except Exception:
-
-            logger.exception(
-                "ENABLE publish failed | Asset: %s",
-                asset_id,
-            )
-
-            return Response(
-                {
-                    "success": False,
-                    "detail": ("ENABLE command delivery is uncertain."),
-                    "data": {
-                        "request_id": request_id,
-                        "command_status": "UNKNOWN",
-                    },
-                },
-                status=status.HTTP_503_SERVICE_UNAVAILABLE,
-            )
-
-        enable_ack = self._wait_for_ack(
-            cache_key=enable_ack_key,
-            controller_id=controller_id,
-            asset_id=asset_id,
-            stage_id=stage.id,
-            command="ENABLE",
-            sent_at=enable_sent_at,
-            timeout_seconds=5,
-        )
-
-        if not enable_ack:
-
-            cleared = self._release_pending(
-                pending_key,
-                request_id,
-                config.id,
-                enable_only=True,
-            )
-            availability = self._get_controller_availability(controller_id)
-
-            return Response(
-                {
-                    "success": False,
-                    "detail": (
-                        "Equipment is not responding. Please check the power "
-                        "supply and network connection. ON command was not sent."
-                    ),
-                    "data": {
-                        "request_id": request_id,
-                        "config_id": config.id,
-                        "equipment_id": equipment.id,
-                        "equipment_code": asset_id,
-                        "action": "ON",
-                        "controller_status": (
-                            "UNRESPONSIVE" if availability == "ONLINE" else availability
-                        ),
-                        "error_code": "ENABLE_ACK_TIMEOUT",
-                        "command_status": "ENABLE_TIMEOUT",
-                        "enable_acknowledged": False,
-                        "on_command_sent": False,
-                        "pending_command_cleared": cleared,
-                        "power_loss_confirmed": False,
-                        "physical_state_confirmed": False,
-                    },
-                },
-                status=status.HTTP_503_SERVICE_UNAVAILABLE,
-            )
-
-        if not enable_ack.get("accepted"):
-
-            self._release_pending(
-                pending_key,
-                request_id,
-                config.id,
-            )
-
-            return Response(
-                {
-                    "success": False,
-                    "detail": ("Controller rejected ENABLE command."),
-                    "data": enable_ack,
-                },
-                status=status.HTTP_409_CONFLICT,
-            )
-
-        logger.info(
-            "ENABLE ACK ACCEPTED | " "Asset: %s | Request ID: %s",
-            asset_id,
-            request_id,
-        )
+            if enable_err is not None:
+                return enable_err
 
         try:
 
@@ -4141,10 +4397,7 @@ class _BasePumpStyleOnView(APIView):
                         "name": stage.name,
                     },
                     "performed_by": request.user.id,
-                    "commands_sent": [
-                        "ENABLE",
-                        "ON",
-                    ],
+                    "commands_sent": ["ON"] if skip_enable else ["ENABLE", "ON"],
                     **self._extra_on_response_data(serializer.validated_data),
                     "controller_timestamp": on_ack.get(
                         "controller_timestamp"
@@ -4389,6 +4642,19 @@ class CompressorOnView(_BasePumpStyleOnView):
     asset_title = "Compressor"
     asset_lower = "compressor"
     asset_upper = "COMPRESSOR"
+
+    def _validate_stage_interlocks(self, stage, equipment, controller_id):
+        return _ensure_compressor_valve_interlock(stage, controller_id)
+
+    def _should_skip_enable(self, controller_id, asset_id):
+        from django.core.cache import cache
+
+        if cache.get(_asset_enabled_cache_key(controller_id, asset_id)) is not True:
+            return False
+        reported = _get_fresh_reported_state(controller_id, asset_id)
+        if reported and reported.get("enabled") is False:
+            return False
+        return True
 
 
 class StepperMotorOnView(_BasePumpStyleOnView):
@@ -5589,11 +5855,18 @@ class FlowSensorOffView(APIView):
 # ==========================================================
 
 
-class _BaseLevelSensorCommandView(APIView):
-    """Shared business logic for enabling and disabling a stage level sensor over MQTT."""
+class _BaseSingleCommandAckView(APIView):
+    """Shared business logic for enabling and disabling stage equipment/sensors over MQTT."""
 
     permission_classes = [IsAuthenticated]
     command = None  # "ENABLE" or "DISABLE"
+    allowed_type_keyword = "level"
+    invalid_type_detail = "Selected equipment is not a Level Sensor."
+    asset_title = "Level Sensor"
+    track_execution_on_enable = True
+
+    def _validate_stage_interlock(self, stage, equipment, config, controller_id, is_enable):
+        return None
 
     def _wait_for_sensor_ack(
         self,
@@ -5667,9 +5940,9 @@ class _BaseLevelSensorCommandView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        if "level" not in equipment.equipment_type.name.lower():
+        if self.allowed_type_keyword not in equipment.equipment_type.name.lower():
             return Response(
-                {"success": False, "detail": "Selected equipment is not a Level Sensor."},
+                {"success": False, "detail": self.invalid_type_detail},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
@@ -5748,7 +6021,7 @@ class _BaseLevelSensorCommandView(APIView):
 
             if not config.is_active:
                 return Response(
-                    {"success": False, "detail": "Level Sensor configuration is inactive."},
+                    {"success": False, "detail": f"{self.asset_title} configuration is inactive."},
                     status=status.HTTP_400_BAD_REQUEST,
                 )
 
@@ -5760,7 +6033,7 @@ class _BaseLevelSensorCommandView(APIView):
                 return Response(
                     {
                         "success": False,
-                        "detail": "Controller is offline. Level Sensor command was not sent.",
+                        "detail": f"Controller is offline. {self.asset_title} command was not sent.",
                         "data": {
                             "config_id": config.id,
                             "controller_id": controller_id,
@@ -5778,46 +6051,36 @@ class _BaseLevelSensorCommandView(APIView):
                 return Response(
                     {
                         "success": False,
-                        "detail": f"Level Sensor is unavailable due to {config.status} status.",
+                        "detail": f"{self.asset_title} is unavailable due to {config.status} status.",
                         "data": {"config_id": config.id, "status": config.status},
                     },
                     status=status.HTTP_409_CONFLICT,
                 )
 
+            interlock_error = self._validate_stage_interlock(
+                stage, equipment, config, controller_id, is_enable
+            )
+            if interlock_error is not None:
+                return interlock_error
+
             reported = cache.get(f"mqtt_reported_state:{controller_code}:{asset_code}")
             reported_enabled = (
                 reported.get("enabled") if isinstance(reported, dict) else None
             )
-            if is_enable and config.current_state == "ON" and reported_enabled is not False:
-                return Response(
-                    {
-                        "success": False,
-                        "detail": "Level Sensor is already enabled.",
-                        "data": {
-                            "config_id": config.id,
-                            "asset_id": asset_id,
-                            "current_state": config.current_state,
-                        },
-                    },
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
+            enabled_flag_cached = cache.get(_asset_enabled_cache_key(controller_id, asset_id)) is True
+            has_open_log = EquipmentManualExecution.objects.filter(
+                equipment=equipment,
+                stage=stage,
+                action="ON",
+                ended_at__isnull=True,
+            ).exists()
 
-            if not is_enable:
-                has_open_log = EquipmentManualExecution.objects.filter(
-                    equipment=equipment,
-                    stage=stage,
-                    action="ON",
-                    ended_at__isnull=True,
-                ).exists()
-                if (
-                    config.current_state == "OFF"
-                    and not has_open_log
-                    and reported_enabled is not True
-                ):
+            if self.track_execution_on_enable:
+                if is_enable and config.current_state == "ON" and reported_enabled is not False:
                     return Response(
                         {
                             "success": False,
-                            "detail": "Level Sensor is already disabled.",
+                            "detail": f"{self.asset_title} is already enabled.",
                             "data": {
                                 "config_id": config.id,
                                 "asset_id": asset_id,
@@ -5826,6 +6089,81 @@ class _BaseLevelSensorCommandView(APIView):
                         },
                         status=status.HTTP_400_BAD_REQUEST,
                     )
+
+                if (
+                    not is_enable
+                    and config.current_state == "OFF"
+                    and not has_open_log
+                    and reported_enabled is not True
+                ):
+                    return Response(
+                        {
+                            "success": False,
+                            "detail": f"{self.asset_title} is already disabled.",
+                            "data": {
+                                "config_id": config.id,
+                                "asset_id": asset_id,
+                                "current_state": config.current_state,
+                            },
+                        },
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+            else:
+                if is_enable:
+                    if config.current_state == "ON" or has_open_log:
+                        return Response(
+                            {
+                                "success": False,
+                                "detail": f"{self.asset_title} is already ON.",
+                                "data": {
+                                    "config_id": config.id,
+                                    "asset_id": asset_id,
+                                    "current_state": config.current_state,
+                                },
+                            },
+                            status=status.HTTP_409_CONFLICT,
+                        )
+                    if (enabled_flag_cached or reported_enabled is True) and reported_enabled is not False:
+                        return Response(
+                            {
+                                "success": False,
+                                "detail": f"{self.asset_title} is already enabled.",
+                                "data": {
+                                    "config_id": config.id,
+                                    "asset_id": asset_id,
+                                    "current_state": config.current_state,
+                                },
+                            },
+                            status=status.HTTP_400_BAD_REQUEST,
+                        )
+                else:
+                    if config.current_state == "ON" or has_open_log:
+                        return Response(
+                            {
+                                "success": False,
+                                "detail": f"Turn OFF the {self.asset_title.lower()} before disabling it.",
+                                "data": {
+                                    "error_code": "COMPRESSOR_ACTIVE",
+                                    "config_id": config.id,
+                                    "asset_id": asset_id,
+                                    "current_state": config.current_state,
+                                },
+                            },
+                            status=status.HTTP_409_CONFLICT,
+                        )
+                    if not enabled_flag_cached and reported_enabled is False:
+                        return Response(
+                            {
+                                "success": False,
+                                "detail": f"{self.asset_title} is already disabled.",
+                                "data": {
+                                    "config_id": config.id,
+                                    "asset_id": asset_id,
+                                    "current_state": config.current_state,
+                                },
+                            },
+                            status=status.HTTP_400_BAD_REQUEST,
+                        )
 
             try:
                 cache.delete(ack_cache_key)
@@ -5837,14 +6175,15 @@ class _BaseLevelSensorCommandView(APIView):
                 )
             except Exception:
                 logger.exception(
-                    "Level Sensor %s command publish failed | Asset: %s",
+                    "%s %s command publish failed | Asset: %s",
+                    self.asset_title,
                     command,
                     asset_id,
                 )
                 return Response(
                     {
                         "success": False,
-                        "detail": f"Unable to send Level Sensor {command} command.",
+                        "detail": f"Unable to send {self.asset_title} {command} command.",
                     },
                     status=status.HTTP_503_SERVICE_UNAVAILABLE,
                 )
@@ -5871,7 +6210,7 @@ class _BaseLevelSensorCommandView(APIView):
                 {
                     "success": False,
                     "detail": (
-                        f"Level Sensor {command} command was sent, but controller "
+                        f"{self.asset_title} {command} command was sent, but controller "
                         "acknowledgement was not received."
                     ),
                     "data": {
@@ -5898,7 +6237,7 @@ class _BaseLevelSensorCommandView(APIView):
             return Response(
                 {
                     "success": False,
-                    "detail": f"Controller rejected Level Sensor {command} command.",
+                    "detail": f"Controller rejected {self.asset_title} {command} command.",
                     "data": {
                         "config_id": config.id,
                         "equipment_id": equipment.id,
@@ -5916,10 +6255,18 @@ class _BaseLevelSensorCommandView(APIView):
 
         ack_time = datetime.fromisoformat(ack["received_at"])
         local_ack_time = timezone.localtime(ack_time)
+        enabled_key = _asset_enabled_cache_key(controller_id, asset_id)
+        log = None
 
         with transaction.atomic():
             config = StageEquipmentConfig.objects.select_for_update().get(pk=config.id)
-            if is_enable:
+            if not self.track_execution_on_enable:
+                if is_enable:
+                    cache.set(enabled_key, True, timeout=3600)
+                else:
+                    cache.delete(enabled_key)
+                response_status = status.HTTP_200_OK
+            elif is_enable:
                 open_logs = list(
                     EquipmentManualExecution.objects.select_for_update().filter(
                         equipment=equipment,
@@ -5951,6 +6298,7 @@ class _BaseLevelSensorCommandView(APIView):
                 config.save(
                     update_fields=["current_state", "start_time", "end_time", "updated_at"]
                 )
+                cache.set(enabled_key, True, timeout=3600)
                 response_status = status.HTTP_201_CREATED
             else:
                 open_logs = list(
@@ -5976,15 +6324,16 @@ class _BaseLevelSensorCommandView(APIView):
                 config.current_state = "OFF"
                 config.end_time = local_ack_time.time()
                 config.save(update_fields=["current_state", "end_time", "updated_at"])
+                cache.delete(enabled_key)
                 response_status = status.HTTP_200_OK
 
         return Response(
             {
                 "success": True,
                 "message": (
-                    "Level Sensor enabled successfully."
+                    f"{self.asset_title} enabled successfully."
                     if is_enable
-                    else "Level Sensor disabled successfully."
+                    else f"{self.asset_title} disabled successfully."
                 ),
                 "data": {
                     "config_id": config.id,
@@ -5994,7 +6343,12 @@ class _BaseLevelSensorCommandView(APIView):
                     "equipment_code": asset_id,
                     "controller_id": controller_id,
                     "command": command,
-                    "action": "ON" if is_enable else "OFF",
+                    "action": (
+                        command
+                        if not self.track_execution_on_enable
+                        else ("ON" if is_enable else "OFF")
+                    ),
+                    "enabled": is_enable,
                     "payload_sent": command_payload,
                     "topic": command_topic,
                     "current_state": config.current_state,
@@ -6012,16 +6366,116 @@ class _BaseLevelSensorCommandView(APIView):
         )
 
 
-class LevelSensorOnView(_BaseLevelSensorCommandView):
+_BaseLevelSensorCommandView = _BaseSingleCommandAckView
+
+
+class LevelSensorOnView(_BaseSingleCommandAckView):
     command = "ENABLE"
 
 
-class LevelSensorOffView(_BaseLevelSensorCommandView):
+class LevelSensorOffView(_BaseSingleCommandAckView):
     command = "DISABLE"
 
 
 LevelSensorEnableView = LevelSensorOnView
 LevelSensorDisableView = LevelSensorOffView
+
+
+class _BaseValveCommandView(_BaseSingleCommandAckView):
+    allowed_type_keyword = "valve"
+    invalid_type_detail = "Selected equipment is not a Valve."
+    asset_title = "Valve"
+    track_execution_on_enable = True
+
+    def _validate_stage_interlock(self, stage, equipment, config, controller_id, is_enable):
+        if is_enable:
+            blocking = _find_other_active_valve(stage, equipment, controller_id)
+            if blocking:
+                other_eq, other_cfg = blocking
+                return Response(
+                    {
+                        "success": False,
+                        "detail": (
+                            f"Only one valve can run at a time. Disable or turn OFF "
+                            f"{other_eq.name} ({other_eq.code}) first."
+                        ),
+                        "data": {
+                            "error_code": "VALVE_MUTUAL_EXCLUSION",
+                            "stage_id": stage.id,
+                            "blocking_valve": {
+                                "id": other_eq.id,
+                                "name": other_eq.name,
+                                "code": other_eq.code,
+                                "current_state": other_cfg.current_state if other_cfg else None,
+                            },
+                        },
+                    },
+                    status=status.HTTP_409_CONFLICT,
+                )
+            return None
+
+        other_active = _find_other_active_valve(stage, equipment, controller_id)
+        if not other_active:
+            running_comp = _has_running_compressor_on_stage(stage, controller_id)
+            if running_comp:
+                comp_eq, comp_cfg = running_comp
+                return Response(
+                    {
+                        "success": False,
+                        "detail": (
+                            f"Cannot disable valve while compressor {comp_eq.name} "
+                            f"({comp_eq.code}) is running. Turn OFF the compressor first."
+                        ),
+                        "data": {
+                            "error_code": "COMPRESSOR_ACTIVE",
+                            "stage_id": stage.id,
+                            "blocking_compressor": {
+                                "id": comp_eq.id,
+                                "name": comp_eq.name,
+                                "code": comp_eq.code,
+                                "current_state": comp_cfg.current_state if comp_cfg else None,
+                            },
+                        },
+                    },
+                    status=status.HTTP_409_CONFLICT,
+                )
+        return None
+
+
+class ValveEnableView(_BaseValveCommandView):
+    """Enable a single valve on a stage while enforcing single-valve mutual exclusion."""
+
+    command = "ENABLE"
+
+
+class ValveDisableView(_BaseValveCommandView):
+    """Disable a valve on a stage when no compressor depends on it running."""
+
+    command = "DISABLE"
+
+
+class _BaseCompressorCommandView(_BaseSingleCommandAckView):
+    allowed_type_keyword = "compressor"
+    invalid_type_detail = "Selected equipment is not a Compressor."
+    asset_title = "Compressor"
+    track_execution_on_enable = False
+
+    def _validate_stage_interlock(self, stage, equipment, config, controller_id, is_enable):
+        if is_enable:
+            return _ensure_compressor_valve_interlock(stage, controller_id)
+        return None
+
+
+class CompressorEnableView(_BaseCompressorCommandView):
+    """Arm/enable a compressor over MQTT after verifying stage valve interlock."""
+
+    command = "ENABLE"
+
+
+class CompressorDisableView(_BaseCompressorCommandView):
+    """Disable an idle/stopped compressor over MQTT."""
+
+    command = "DISABLE"
 
 
 # =========================================================

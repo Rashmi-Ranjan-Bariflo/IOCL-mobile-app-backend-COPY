@@ -3,6 +3,8 @@ from .views import (
     AssetDetailsByIdAPIView,
     CoagulantDosingMotorOffView,
     CoagulantDosingMotorOnView,
+    CompressorDisableView,
+    CompressorEnableView,
     CompressorOffView,
     CompressorOnView,
     EquipmentManualExecutionByEquipmentView,
@@ -20,6 +22,8 @@ from .views import (
     StageSensorListView,
     StepperMotorOffView,
     StepperMotorOnView,
+    ValveDisableView,
+    ValveEnableView,
     ValveOnView,
     ValveOffView,
     MotorOnView,
@@ -41,12 +45,16 @@ urlpatterns = [
     # Valve
     path("valve/<int:equipment_id>/on/", ValveOnView.as_view(),),
     path("valve/<int:equipment_id>/off/", ValveOffView.as_view(),),
+    path("valve/<int:equipment_id>/enable/", ValveEnableView.as_view(), name="valve-enable",),
+    path("valve/<int:equipment_id>/disable/", ValveDisableView.as_view(), name="valve-disable",),
     # Motor
     path("pump/<int:equipment_id>/on/", MotorOnView.as_view(),),
     path("pump/<int:equipment_id>/off/", MotorOffView.as_view(),),
     # Compressor
     path("compressor/<int:equipment_id>/on/", CompressorOnView.as_view(), name="compressor-on",),
     path("compressor/<int:equipment_id>/off/", CompressorOffView.as_view(), name="compressor-off",),
+    path("compressor/<int:equipment_id>/enable/", CompressorEnableView.as_view(), name="compressor-enable",),
+    path("compressor/<int:equipment_id>/disable/", CompressorDisableView.as_view(), name="compressor-disable",),
     # Stepper Motor
     path("stepper-motor/<int:equipment_id>/on/", StepperMotorOnView.as_view(), name="stepper-motor-on",),
     path("stepper-motor/<int:equipment_id>/off/", StepperMotorOffView.as_view(), name="stepper-motor-off",),
