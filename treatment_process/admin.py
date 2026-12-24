@@ -2,7 +2,7 @@ from django.contrib import admin
 
 from .models import (
     TreatmentStage,
-    TreatmentProcess,
+    SubTreatmentStage,
     TreatmentBatch,
     StageExecutionLog,
     DosingRecord,
@@ -63,18 +63,17 @@ class TreatmentStageAdmin(admin.ModelAdmin):
 
 
 # ==========================================================
-# TREATMENT PROCESS ADMIN
+# SUB TREATMENT STAGE ADMIN
 # ==========================================================
-@admin.register(TreatmentProcess)
-class TreatmentProcessAdmin(admin.ModelAdmin):
+@admin.register(SubTreatmentStage)
+class SubTreatmentStageAdmin(admin.ModelAdmin):
+    filter_horizontal = ("equipments",)
 
     list_display = (
         "id",
         "name",
         "stage",
         "sequence",
-        "duration_seconds",
-        "target_volume_liters",
         "is_active",
         "created_at",
         "updated_at",

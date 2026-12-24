@@ -7,7 +7,7 @@ from .models import (
     StageBatch,
     StageBatchProcessExecution,
     TreatmentStage,
-    TreatmentProcess,
+    SubTreatmentStage,
     TreatmentBatch,
     StageExecutionLog,
     DosingRecord,
@@ -18,7 +18,24 @@ from .models import (
 # ==========================================================
 # TREATMENT STAGE SERIALIZER
 # ==========================================================
+class SubStageEquipmentSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Equipment
+        fields = ("id", "name", "code")
+
+
+class NestedSubTreatmentStageSerializer(serializers.ModelSerializer):
+    equipments = SubStageEquipmentSerializer(many=True, read_only=True)
+
+    class Meta:
+        model = SubTreatmentStage
+        fields = ("id", "name", "sequence", "equipments")
+
+
 class TreatmentStageSerializer(serializers.ModelSerializer):
+    sub_treatment_stages = NestedSubTreatmentStageSerializer(
+        source="processes", many=True, read_only=True
+    )
 
     process_count = serializers.IntegerField(source="processes.count", read_only=True)
 
@@ -36,6 +53,7 @@ class TreatmentStageSerializer(serializers.ModelSerializer):
             "controller_id",
             "is_active",
             "process_count",
+            "sub_treatment_stages",
             "created_at",
             "updated_at",
         ]
@@ -50,16 +68,26 @@ class TreatmentStageSerializer(serializers.ModelSerializer):
 
 
 # ==========================================================
-# TREATMENT PROCESS SERIALIZER
+# SUB TREATMENT STAGE SERIALIZER
 # ==========================================================
-class TreatmentProcessSerializer(serializers.ModelSerializer):
+class OwnedEquipmentField(serializers.PrimaryKeyRelatedField):
+    def get_queryset(self):
+        return Equipment.objects.filter(user=self.context["request"].user)
+
+
+class SubStageAssignmentSerializer(serializers.Serializer):
+    equipments = OwnedEquipmentField(many=True, allow_empty=False)
+
+
+class SubTreatmentStageSerializer(serializers.ModelSerializer):
+    equipments = OwnedEquipmentField(many=True, required=False, write_only=True)
 
     stage_name = serializers.CharField(source="stage.name", read_only=True)
 
     stage_type = serializers.CharField(source="stage.stage_type", read_only=True)
 
     class Meta:
-        model = TreatmentProcess
+        model = SubTreatmentStage
 
         fields = [
             "id",
@@ -69,8 +97,7 @@ class TreatmentProcessSerializer(serializers.ModelSerializer):
             "name",
             "description",
             "sequence",
-            "duration_seconds",
-            "target_volume_liters",
+            "equipments",
             "is_active",
             "created_at",
             "updated_at",

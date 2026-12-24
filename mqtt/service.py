@@ -66,7 +66,6 @@ def auto_remove_unresolved_records(
     before_dt=None,
     exclude_pk=None,
 ):
-    """Automatically delete resolved RECONCILIATION_REQUIRED records from StageBatchEventLog."""
     qs = StageBatchEventLog.objects.filter(reason__in=UNRESOLVED_EVENT_REASONS)
     if stage is not None:
         qs = qs.filter(stage=stage)
@@ -444,7 +443,7 @@ class MQTTService:
                                 timeout=10,
                             )
 
-# =====================================
+                            # =====================================
                             # MANUAL MOTOR ENABLE ACK HANDLING
                             # =====================================
 

@@ -9,7 +9,7 @@ from rest_framework.views import APIView
 
 from .models import (
     TreatmentStage,
-    TreatmentProcess,
+    SubTreatmentStage,
     TreatmentBatch,
     StageExecutionLog,
     DosingRecord,
@@ -20,7 +20,9 @@ from .models import (
 
 from .serializers import (
     TreatmentStageSerializer,
-    TreatmentProcessSerializer,
+    SubTreatmentStageSerializer,
+    NestedSubTreatmentStageSerializer,
+    SubStageAssignmentSerializer,
     TreatmentBatchSerializer,
     StageExecutionLogSerializer,
     DosingRecordSerializer,
@@ -52,7 +54,7 @@ def get_process_for_user(process_id, user):
     through its treatment stage.
     """
     return (
-        TreatmentProcess.objects.filter(
+        SubTreatmentStage.objects.filter(
             id=process_id,
             stage__user=user,
         )
@@ -100,7 +102,7 @@ def update_stage_status(stage_execution):
     batch = stage_execution.batch
     stage = stage_execution.stage
 
-    processes = TreatmentProcess.objects.filter(
+    processes = SubTreatmentStage.objects.filter(
         stage=stage,
         is_active=True,
     )
@@ -248,7 +250,9 @@ class TreatmentStageListCreateView(APIView):
 
         stages = TreatmentStage.objects.filter(user=request.user).prefetch_related(
             "equipments",
-            "processes",
+            Prefetch(
+                "processes__equipments", queryset=Equipment.objects.filter(user=request.user)
+            ),
         )
 
         stage_type = request.query_params.get("stage_type")
@@ -299,17 +303,33 @@ class TreatmentStageListCreateView(APIView):
 
 
 # ==========================================================
-# TREATMENT PROCESS
+# SUB TREATMENT STAGE
 # ==========================================================
 
 
-class TreatmentProcessListCreateView(APIView):
+class SubStageEquipmentView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, pk):
+        sub_stage = SubTreatmentStage.objects.filter(pk=pk, stage__user=request.user).first()
+        if not sub_stage:
+            return Response({"success": False, "message": "Sub-stage not found."}, status=404)
+
+        serializer = SubStageAssignmentSerializer(data=request.data, context={"request": request})
+        if not serializer.is_valid():
+            return Response({"success": False, "errors": serializer.errors}, status=400)
+
+        sub_stage.equipments.add(*serializer.validated_data["equipments"])
+        return Response({"success": True, "data": NestedSubTreatmentStageSerializer(sub_stage).data})
+
+
+class SubTreatmentStageListCreateView(APIView):
 
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
 
-        processes = TreatmentProcess.objects.filter(
+        processes = SubTreatmentStage.objects.filter(
             stage__user=request.user
         ).select_related("stage")
 
@@ -329,7 +349,7 @@ class TreatmentProcessListCreateView(APIView):
             "sequence",
         )
 
-        serializer = TreatmentProcessSerializer(processes, many=True)
+        serializer = SubTreatmentStageSerializer(processes, many=True)
 
         return Response(
             {
@@ -340,7 +360,7 @@ class TreatmentProcessListCreateView(APIView):
 
     def post(self, request):
 
-        serializer = TreatmentProcessSerializer(data=request.data)
+        serializer = SubTreatmentStageSerializer(data=request.data, context={"request": request})
 
         if serializer.is_valid():
 
@@ -573,7 +593,7 @@ class TreatmentBatchStartView(APIView):
         # --------------------------------------------------
 
         first_process = (
-            TreatmentProcess.objects.filter(
+            SubTreatmentStage.objects.filter(
                 stage=stage_execution.stage,
                 is_active=True,
             )
@@ -709,7 +729,7 @@ class TreatmentProcessCompleteView(APIView):
                 )
 
                 next_process = (
-                    TreatmentProcess.objects.filter(
+                    SubTreatmentStage.objects.filter(
                         stage=next_stage_execution.stage,
                         is_active=True,
                     )
@@ -1060,7 +1080,7 @@ class TreatmentBatchCurrentProcessView(APIView):
                 }
             )
 
-        serializer = TreatmentProcessSerializer(process_log.process)
+        serializer = SubTreatmentStageSerializer(process_log.process)
 
         return Response(
             {
@@ -1445,7 +1465,8 @@ class InletStageEquipmentView(APIView):
                 Prefetch(
                     "equipments",
                     queryset=equipment_queryset,
-                )
+                ),
+                Prefetch("processes__equipments", queryset=equipment_queryset),
             )
             .order_by("sequence")
         )
@@ -1506,6 +1527,9 @@ class InletStageEquipmentView(APIView):
                 "sequence": stage.sequence,
                 "description": stage.description,
                 "equipment": equipment_data,
+                "sub_treatment_stages": NestedSubTreatmentStageSerializer(
+                    stage.processes.all(), many=True
+                ).data,
             }
 
             if stage.stage_type == "WASTEWATER_COLLECTION":
@@ -1843,6 +1867,10 @@ class TreatmentStageEquipmentListView(APIView):
                 )
                 .prefetch_related(
                     Prefetch(
+                        "processes__equipments",
+                        queryset=Equipment.objects.filter(user=request.user, is_active=True),
+                    ),
+                    Prefetch(
                         "equipments",
                         queryset=Equipment.objects.filter(is_active=True)
                         .select_related("equipment_type")
@@ -1921,6 +1949,9 @@ class TreatmentStageEquipmentListView(APIView):
                             "name": stage.name,
                             "stage_type": stage.stage_type,
                             "sequence": stage.sequence,
+                            "sub_treatment_stages": NestedSubTreatmentStageSerializer(
+                                stage.processes.all(), many=True
+                            ).data,
                         },
                         "equipment_types": equipment_type_data,
                     },
@@ -2503,7 +2534,7 @@ from rest_framework import status
 
 from treatment_process.models import (
     TreatmentStage,
-    TreatmentProcess,
+    SubTreatmentStage,
     StageBatch,
     StageBatchProcessExecution,
 )
@@ -2519,7 +2550,7 @@ from rest_framework import status
 
 from treatment_process.models import (
     TreatmentStage,
-    TreatmentProcess,
+    SubTreatmentStage,
     StageBatch,
     StageBatchProcessExecution,
 )
@@ -2538,7 +2569,7 @@ from rest_framework import status
 
 from treatment_process.models import (
     TreatmentStage,
-    TreatmentProcess,
+    SubTreatmentStage,
     StageBatch,
     StageBatchProcessExecution,
 )

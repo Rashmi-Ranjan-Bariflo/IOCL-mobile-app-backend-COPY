@@ -39,12 +39,13 @@ urlpatterns = [
     path("types/<int:pk>/", EquipmentTypeDetailView.as_view(),),
     # ======================================================
     #                     EQUIPMENT
-    # ======================================================
+    # ====================================================== 
     path("", EquipmentListCreateView.as_view(),),
     path("<int:pk>/",EquipmentDetailView.as_view(),),
     # Valve
     path("valve/<int:equipment_id>/on/", ValveOnView.as_view(),),
     path("valve/<int:equipment_id>/off/", ValveOffView.as_view(),),
+
     path("valve/<int:equipment_id>/enable/", ValveEnableView.as_view(), name="valve-enable",),
     path("valve/<int:equipment_id>/disable/", ValveDisableView.as_view(), name="valve-disable",),
     # Motor
@@ -77,7 +78,6 @@ urlpatterns = [
     path("level-sensor/<int:equipment_id>/off/",LevelSensorOffView.as_view(),name="level-sensor-off",),
     path("level-sensor/<int:equipment_id>/enable/",LevelSensorEnableView.as_view(),name="level-sensor-enable",),
     path("level-sensor/<int:equipment_id>/disable/",LevelSensorDisableView.as_view(),name="level-sensor-disable",),
-
 
     # ===================== Web ===========================
     path("assets/category-cards/",AssetCategoryCardsAPIView.as_view(),name="asset-category-cards"),

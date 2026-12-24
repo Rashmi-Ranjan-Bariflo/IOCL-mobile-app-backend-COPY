@@ -3,7 +3,8 @@ from django.urls import path
 
 from .views import (
     TreatmentStageListCreateView,
-    TreatmentProcessListCreateView,
+    SubTreatmentStageListCreateView,
+    SubStageEquipmentView,
     TreatmentProcessCompleteView,
     TreatmentBatchListCreateView,
     TreatmentBatchStartView,
@@ -25,7 +26,9 @@ from .views import (
 
 urlpatterns = [
     path("stages/", TreatmentStageListCreateView.as_view(), name="treatment-stage-list-create"),
-    path("processes/", TreatmentProcessListCreateView.as_view(), name="treatment-process-list-create"),
+    path("sub-treatment-stages/", SubTreatmentStageListCreateView.as_view(), name="sub-treatment-stage-list-create"),
+    path("sub-treatment-stages/<int:pk>/equipments/", SubStageEquipmentView.as_view(), name="sub-stage-equipment-add"),
+    path("processes/", SubTreatmentStageListCreateView.as_view(), name="treatment-process-list-create"),
     path("process-execution/<int:pk>/complete/", TreatmentProcessCompleteView.as_view(), name="treatment-process-execution-complete"),
 
     path("batches/", TreatmentBatchListCreateView.as_view(), name="treatment-batch-list-create"),

@@ -23,7 +23,6 @@ from mqtt.redis_bus import publish_mqtt_command
 
 from treatment_process.models import (
     StageEquipmentConfig,
-    TreatmentProcess,
     TreatmentStage,
 )
 

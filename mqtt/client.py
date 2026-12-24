@@ -3,11 +3,13 @@ import json
 import logging
 import os
 import socket
+import sys
 import threading
 import uuid
 
 from dataclasses import dataclass
 from datetime import datetime
+from itertools import cycle
 
 import paho.mqtt.client as mqtt
 
@@ -70,6 +72,7 @@ class MQTTClient:
         self._lock = threading.RLock()
         self._lifecycle_lock = threading.Lock()
         self._print_lock = threading.Lock()
+        self._message_colors = cycle((96, 93, 92, 95, 94))
 
     # =====================================================
     #               FORMAT MQTT PAYLOAD
@@ -92,7 +95,7 @@ class MQTTClient:
 
             return json.dumps(
                 parsed_payload,
-                indent=4,
+                separators=(",", ":"),
                 ensure_ascii=False,
             )
 
@@ -144,16 +147,20 @@ class MQTTClient:
                 f"Duplicate    : {dup}",
                 "-" * 80,
                 "PAYLOAD:",
+                "",
                 formatted_payload,
+                "",
                 "=" * 80,
+                "",
                 "",
             ]
 
             with self._print_lock:
-                print(
-                    "\n".join(lines),
-                    flush=True,
-                )
+                output = "\n".join(lines)
+                if sys.stdout.isatty() and not os.getenv("NO_COLOR") and os.getenv("TERM") != "dumb":
+                    color = 91 if topic_type == "HEARTBEAT" else next(self._message_colors)
+                    output = f"\033[{color}m{output}\033[0m"
+                print(output, flush=True)
 
         except Exception:
             logger.exception(

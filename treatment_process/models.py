@@ -71,16 +71,14 @@ class TreatmentStage(models.Model):
 
 
 # ==========================================================
-# TREATMENT PROCESS
+# SUB TREATMENT STAGE
 # ==========================================================
-class TreatmentProcess(models.Model):
+class SubTreatmentStage(models.Model):
 
     stage = models.ForeignKey(TreatmentStage, on_delete=models.PROTECT, related_name="processes")
     name = models.CharField(max_length=150)
     description = models.TextField(blank=True, null=True)
     sequence = models.PositiveIntegerField()
-    duration_seconds = models.PositiveIntegerField(default=0, help_text="Expected process duration in seconds")
-    target_volume_liters = models.DecimalField(max_digits=10, decimal_places=2, blank=True, null=True)
     equipments = models.ManyToManyField(Equipment,related_name="treatment_processes",blank=True,)
     is_active = models.BooleanField(default=True)
 
@@ -340,7 +338,7 @@ class ProcessExecutionLog(models.Model):
     ]
 
     batch = models.ForeignKey(TreatmentBatch, on_delete=models.CASCADE, related_name="process_execution_logs")
-    process = models.ForeignKey(TreatmentProcess, on_delete=models.PROTECT, related_name="execution_logs")
+    process = models.ForeignKey(SubTreatmentStage, on_delete=models.PROTECT, related_name="execution_logs")
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default="PENDING")
 
     started_at = models.DateTimeField(blank=True, null=True)
@@ -564,7 +562,7 @@ class StageBatchProcessExecution(models.Model):
     ]
 
     stage_batch = models.ForeignKey(StageBatch,on_delete=models.CASCADE, related_name="process_executions",)
-    process = models.ForeignKey(TreatmentProcess, on_delete=models.PROTECT, related_name="stage_batch_executions",)
+    process = models.ForeignKey(SubTreatmentStage, on_delete=models.PROTECT, related_name="stage_batch_executions",)
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default="PENDING",)
 
     started_at = models.DateTimeField(blank=True, null=True,)

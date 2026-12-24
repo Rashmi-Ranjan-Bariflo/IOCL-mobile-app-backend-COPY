@@ -75,7 +75,7 @@
 
 #     def execute_process(self, process_execution):
 #         """
-#         Execute one TreatmentProcess.
+#         Execute one SubTreatmentStage.
 
 #         Important:
 #             The same equipment can be used by multiple processes.
@@ -502,7 +502,7 @@
 #             OFF -> ON
 #             ON  -> OFF
 
-#         The state is NOT stored on TreatmentProcess.
+#         The state is NOT stored on SubTreatmentStage.
 
 #         The current state always comes from the Equipment record.
 
@@ -770,7 +770,7 @@ from treatment_process.models import (
 #             # -------------------------------------------------
 #             # Process equipment comes ONLY from:
 #             #
-#             #     TreatmentProcess.equipments
+#             #     SubTreatmentStage.equipments
 #             #
 #             # We do not use stage.equipments here.
 #             # -------------------------------------------------
@@ -1314,7 +1314,7 @@ from treatment_process.models import (
 #             #
 #             # IMPORTANT:
 #             #
-#             # We use TreatmentProcess.equipments.
+#             # We use SubTreatmentStage.equipments.
 #             #
 #             # We do NOT use stage.equipments here.
 #             # -------------------------------------------------
@@ -3764,7 +3764,7 @@ class StageExecutionService:
             # Get the next PENDING process.
             #
             # Processes are always executed according to
-            # TreatmentProcess.sequence.
+            # SubTreatmentStage.sequence.
             # -------------------------------------------------
 
             process_execution = (
@@ -3830,11 +3830,11 @@ class StageExecutionService:
 
     def execute_process(self,process_execution):
         """
-        Execute one TreatmentProcess.
+        Execute one SubTreatmentStage.
 
         Equipment is taken ONLY from:
 
-            TreatmentProcess.equipments
+            SubTreatmentStage.equipments
 
         The same equipment may appear in multiple processes.
 
