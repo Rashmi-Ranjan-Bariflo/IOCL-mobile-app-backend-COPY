@@ -256,3 +256,6 @@ class StepperMotorOnSerializer(EquipmentOnOffSerializer):
         default=938,
         min_value=1,
     )
+
+class EquipmentStageIdSerializer(serializers.Serializer):
+    stage_id = serializers.IntegerField(min_value=1, max_value=2**63 - 1)

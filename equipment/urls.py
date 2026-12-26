@@ -1,5 +1,22 @@
 from django.urls import path
 from .views import (
+    EquipmentStatusAPIView,
+    FlocculationDosingInletPumpEnableAPIView,
+    FlocculationDosingInletPumpOnAPIView,
+    FlocculationDosingInletPumpOffAPIView,
+    FlocculationDosingInletPumpDisableAPIView,
+    FlocculationDosingOutletPumpEnableAPIView,
+    FlocculationDosingOutletPumpOnAPIView,
+    FlocculationDosingOutletPumpOffAPIView,
+    FlocculationDosingOutletPumpDisableAPIView,
+    FlocculationDosingCompressorEnableAPIView,
+    FlocculationDosingCompressorOnAPIView,
+    FlocculationDosingCompressorOffAPIView,
+    FlocculationDosingCompressorDisableAPIView,
+    FlocculationDosingStepperEnableAPIView,
+    FlocculationDosingStepperOnAPIView,
+    FlocculationDosingStepperOffAPIView,
+    FlocculationDosingStepperDisableAPIView,
     AssetDetailsByIdAPIView,
     CoagulantDosingMotorOffView,
     CoagulantDosingMotorOnView,
@@ -32,6 +49,8 @@ from .views import (
 )
 
 urlpatterns = [
+    path("stage/<int:stage_id>/<int:equipment_id>/status/",EquipmentStatusAPIView.as_view(),),
+    path("<int:equipment_id>/status/", EquipmentStatusAPIView.as_view(),),
     # ======================================================
     #                  EQUIPMENT TYPES
     # ======================================================
@@ -84,5 +103,22 @@ urlpatterns = [
     path("assets/detail/",AssetDetailsListAPIView.as_view(),name="asset-details-list"),
     path("assets/detail/<int:pk>/", AssetDetailsByIdAPIView.as_view(), name="asset-details-by-id",),
     path("assets/overview/",AssetOverviewAPIView.as_view(),name="asset-overview"),
-]
 
+    # Flocculation Dosing (Controller006)
+    path("flocculation-dosing/inletpump/<int:equipment_id>/enable/",FlocculationDosingInletPumpEnableAPIView.as_view(),name="flocculation-dosing-inletpump-enable",),
+    path("flocculation-dosing/inletpump/<int:equipment_id>/on/",FlocculationDosingInletPumpOnAPIView.as_view(),name="flocculation-dosing-inletpump-on",),
+    path("flocculation-dosing/inletpump/<int:equipment_id>/off/",FlocculationDosingInletPumpOffAPIView.as_view(),name="flocculation-dosing-inletpump-off",),
+    path("flocculation-dosing/inletpump/<int:equipment_id>/disable/",FlocculationDosingInletPumpDisableAPIView.as_view(),name="flocculation-dosing-inletpump-disable",),
+    path("flocculation-dosing/outletpump/<int:equipment_id>/enable/",FlocculationDosingOutletPumpEnableAPIView.as_view(),name="flocculation-dosing-outletpump-enable",),
+    path("flocculation-dosing/outletpump/<int:equipment_id>/on/",FlocculationDosingOutletPumpOnAPIView.as_view(),name="flocculation-dosing-outletpump-on",),
+    path("flocculation-dosing/outletpump/<int:equipment_id>/off/",FlocculationDosingOutletPumpOffAPIView.as_view(),name="flocculation-dosing-outletpump-off",),
+    path("flocculation-dosing/outletpump/<int:equipment_id>/disable/",FlocculationDosingOutletPumpDisableAPIView.as_view(),name="flocculation-dosing-outletpump-disable",),
+    path("flocculation-dosing/compressor/<int:equipment_id>/enable/",FlocculationDosingCompressorEnableAPIView.as_view(),name="flocculation-dosing-compressor-enable",),
+    path("flocculation-dosing/compressor/<int:equipment_id>/on/",FlocculationDosingCompressorOnAPIView.as_view(),name="flocculation-dosing-compressor-on",),
+    path("flocculation-dosing/compressor/<int:equipment_id>/off/",FlocculationDosingCompressorOffAPIView.as_view(),name="flocculation-dosing-compressor-off",),
+    path("flocculation-dosing/compressor/<int:equipment_id>/disable/",FlocculationDosingCompressorDisableAPIView.as_view(),name="flocculation-dosing-compressor-disable",),
+    path("flocculation-dosing/stepper/<int:equipment_id>/enable/", FlocculationDosingStepperEnableAPIView.as_view(), name="flocculation-dosing-stepper-enable",),
+    path("flocculation-dosing/stepper/<int:equipment_id>/on/",FlocculationDosingStepperOnAPIView.as_view(),name="flocculation-dosing-stepper-on",),
+    path("flocculation-dosing/stepper/<int:equipment_id>/off/",FlocculationDosingStepperOffAPIView.as_view(),name="flocculation-dosing-stepper-off",),
+    path("flocculation-dosing/stepper/<int:equipment_id>/disable/",FlocculationDosingStepperDisableAPIView.as_view(),name="flocculation-dosing-stepper-disable",),
+]

@@ -36,9 +36,9 @@ class MQTTClient:
     def __init__(self):
 
         base_client_id = str(getattr(settings, "MQTT_CLIENT_ID", "") or "AQUAPOD_DJANGO").strip()
-        unique_client_id = (
-            f"{base_client_id}-{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:6]}"
-        )[:64]
+        # Keep the unique suffix even when the configured prefix is long.
+        prefix = f"{base_client_id}-{socket.gethostname()}-{os.getpid()}"
+        unique_client_id = f"{prefix[:51]}-{uuid.uuid4().hex[:12]}"
 
         self.client = mqtt.Client(
             client_id=unique_client_id,
@@ -597,6 +597,15 @@ class MQTTClient:
     def is_connected(self):
 
         return self.client.is_connected()
+
+    @property
+    def subscriptions_ready(self):
+        with self._lock:
+            return (
+                self.is_connected
+                and not self._pending
+                and self._requested.keys() == self._subscriptions.keys()
+            )
 
     @property
     def is_loop_running(self):

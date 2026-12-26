@@ -1093,6 +1093,22 @@ class StageEquipmentConfig(models.Model):
         null=True,
     )
 
+    # Last controller confirmation, independent of the ON/OFF output.
+    enabled = models.BooleanField(null=True, editable=False)
+    enabled_at = models.DateTimeField(null=True, editable=False)
+    enabled_source = models.CharField(max_length=16, null=True, editable=False)
+
+    @classmethod
+    def record_enabled(cls, stage_id, equipment_id, enabled, received_at, source):
+        if not isinstance(enabled, bool):
+            return
+        cls.objects.filter(
+            models.Q(enabled_at__isnull=True) | models.Q(enabled_at__lt=received_at),
+            stage_id=stage_id,
+            equipment_id=equipment_id,
+            is_active=True,
+        ).update(enabled=enabled, enabled_at=received_at, enabled_source=source)
+
     current_state = models.CharField(
         max_length=10,
         choices=STATE_CHOICES,

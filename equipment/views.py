@@ -13,6 +13,7 @@ from django.forms.models import model_to_dict
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 
+from redis.exceptions import RedisError
 from rest_framework import status
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
@@ -33,6 +34,7 @@ from .models import (
 )
 
 from .serializers import (
+    EquipmentStageIdSerializer,
     EquipmentOnOffSerializer,
     EquipmentSerializer,
     EquipmentTypeSerializer,
@@ -65,7 +67,6 @@ from equipment.models import (
 from equipment.serializers import MotorOnSerializer
 
 from mqtt.redis_bus import publish_mqtt_command
-
 
 logger = logging.getLogger(__name__)
 
@@ -519,22 +520,37 @@ def _initialize_manual_configuration(stage, equipment):
     """Initialize from registered stage membership, without assuming physical state."""
     if not _is_registered_stage_equipment(stage, equipment):
         return Response(
-            {"success": False, "detail": "Equipment is not registered to this stage.",
-             "error_code": "ASSET_MAPPING_REQUIRED", "command_sent": False},
+            {
+                "success": False,
+                "detail": "Equipment is not registered to this stage.",
+                "error_code": "ASSET_MAPPING_REQUIRED",
+                "command_sent": False,
+            },
             status=status.HTTP_409_CONFLICT,
         )
     with transaction.atomic():
         config, created = StageEquipmentConfig.objects.get_or_create(
-            stage=stage, equipment=equipment,
-            defaults={"status": "INACTIVE", "is_active": False,
-                      "duration_seconds": None},
+            stage=stage,
+            equipment=equipment,
+            defaults={
+                "status": "INACTIVE",
+                "is_active": False,
+                "duration_seconds": None,
+            },
         )
     return Response(
-        {"success": False,
-         "detail": "Configuration initialized or recovered; commissioning and physical state verification are required before operation.",
-         "data": {"config_id": config.pk, "configuration_created": created,
-                  "error_code": "COMMISSIONING_REQUIRED", "command_sent": False,
-                  "physical_state_confirmed": False, "verified_state": None}},
+        {
+            "success": False,
+            "detail": "Configuration initialized or recovered; commissioning and physical state verification are required before operation.",
+            "data": {
+                "config_id": config.pk,
+                "configuration_created": created,
+                "error_code": "COMMISSIONING_REQUIRED",
+                "command_sent": False,
+                "physical_state_confirmed": False,
+                "verified_state": None,
+            },
+        },
         status=status.HTTP_409_CONFLICT,
     )
 
@@ -564,8 +580,9 @@ def _get_stage_controller_equipment_entries(stage, controller_id, type_keyword):
     """Return (equipment, config_or_none) pairs belonging to stage's active controller."""
     controller_code = str(controller_id or "").strip().casefold()
     configs = list(
-        StageEquipmentConfig.objects.select_related("equipment", "equipment__equipment_type")
-        .filter(
+        StageEquipmentConfig.objects.select_related(
+            "equipment", "equipment__equipment_type"
+        ).filter(
             stage=stage,
             is_active=True,
             equipment__is_active=True,
@@ -606,20 +623,34 @@ def _is_valve_currently_active(stage, eq, config, controller_id):
         return True
     if cache.get(_asset_enabled_cache_key(controller_id, eq.code)) is True:
         return True
-    if controller_code and asset_code and cache.get(f"mqtt_pending:{controller_code}:{asset_code}"):
+    if (
+        controller_code
+        and asset_code
+        and cache.get(f"mqtt_pending:{controller_code}:{asset_code}")
+    ):
         return True
     reported = _get_fresh_reported_state(controller_id, eq.code)
     if reported:
-        if reported.get("enabled") is True or str(reported.get("reported_output_state") or "").upper() == "ON":
+        if (
+            reported.get("enabled") is True
+            or str(reported.get("reported_output_state") or "").upper() == "ON"
+        ):
             return True
-        if str(reported.get("reported_state") or "").strip().upper() in {"ON", "OPEN", "RUNNING", "ENABLED"}:
+        if str(reported.get("reported_state") or "").strip().upper() in {
+            "ON",
+            "OPEN",
+            "RUNNING",
+            "ENABLED",
+        }:
             return True
     return False
 
 
 def _find_other_active_valve(stage, equipment, controller_id):
     """Return (other_equipment, other_config) if another valve on the stage is active/ON."""
-    for other_eq, other_cfg in _get_stage_controller_equipment_entries(stage, controller_id, "valve"):
+    for other_eq, other_cfg in _get_stage_controller_equipment_entries(
+        stage, controller_id, "valve"
+    ):
         if other_eq.id == equipment.id:
             continue
         if _is_valve_currently_active(stage, other_eq, other_cfg, controller_id):
@@ -629,7 +660,9 @@ def _find_other_active_valve(stage, equipment, controller_id):
 
 def _ensure_compressor_valve_interlock(stage, controller_id):
     """Require exactly one active valve before enabling/starting a compressor when stage has valves."""
-    valve_entries = _get_stage_controller_equipment_entries(stage, controller_id, "valve")
+    valve_entries = _get_stage_controller_equipment_entries(
+        stage, controller_id, "valve"
+    )
     if not valve_entries:
         return None
     active_valves = [
@@ -673,7 +706,9 @@ def _ensure_compressor_valve_interlock(stage, controller_id):
 
 def _has_running_compressor_on_stage(stage, controller_id):
     """Return (comp_eq, comp_cfg) if any compressor in stage is currently running."""
-    for comp_eq, comp_cfg in _get_stage_controller_equipment_entries(stage, controller_id, "compressor"):
+    for comp_eq, comp_cfg in _get_stage_controller_equipment_entries(
+        stage, controller_id, "compressor"
+    ):
         if comp_cfg and comp_cfg.current_state == "ON":
             return comp_eq, comp_cfg
         if EquipmentManualExecution.objects.filter(
@@ -685,14 +720,17 @@ def _has_running_compressor_on_stage(stage, controller_id):
             return comp_eq, comp_cfg
         reported = _get_fresh_reported_state(controller_id, comp_eq.code)
         if reported:
-            payload = reported.get("payload") if isinstance(reported.get("payload"), dict) else {}
-            if (
-                str(reported.get("reported_state") or "").strip().upper() == "RUNNING"
-                or (
-                    str(payload.get("compressor") or "").strip().upper() == "ON"
-                    and str(payload.get("contactor") or "").strip().upper() == "ON"
-                    and str(reported.get("reported_state") or "").strip().upper() != "FAULT"
-                )
+            payload = (
+                reported.get("payload")
+                if isinstance(reported.get("payload"), dict)
+                else {}
+            )
+            if str(
+                reported.get("reported_state") or ""
+            ).strip().upper() == "RUNNING" or (
+                str(payload.get("compressor") or "").strip().upper() == "ON"
+                and str(payload.get("contactor") or "").strip().upper() == "ON"
+                and str(reported.get("reported_state") or "").strip().upper() != "FAULT"
             ):
                 return comp_eq, comp_cfg
     return None
@@ -732,30 +770,36 @@ def _telemetry_reports_active_or_fault(reported):
         return False
 
     payload = (
-        reported.get("payload")
-        if isinstance(reported.get("payload"), dict)
-        else {}
+        reported.get("payload") if isinstance(reported.get("payload"), dict) else {}
     )
-    reported_state = str(
-        reported.get("reported_state") or payload.get("state") or ""
-    ).strip().upper()
+    reported_state = (
+        str(reported.get("reported_state") or payload.get("state") or "")
+        .strip()
+        .upper()
+    )
     reported_output = str(reported.get("reported_output_state") or "").strip().upper()
     pump = str(reported.get("pump") or payload.get("pump") or "").strip().upper()
     motor = str(reported.get("motor") or payload.get("motor") or "").strip().upper()
-    compressor = str(
-        reported.get("compressor") or payload.get("compressor") or ""
-    ).strip().upper()
-    stepper = str(
-        reported.get("stepper")
-        or payload.get("stepper")
-        or reported.get("stepper_motor")
-        or payload.get("stepper_motor")
-        or ""
-    ).strip().upper()
+    compressor = (
+        str(reported.get("compressor") or payload.get("compressor") or "")
+        .strip()
+        .upper()
+    )
+    stepper = (
+        str(
+            reported.get("stepper")
+            or payload.get("stepper")
+            or reported.get("stepper_motor")
+            or payload.get("stepper_motor")
+            or ""
+        )
+        .strip()
+        .upper()
+    )
     valve = str(reported.get("valve") or payload.get("valve") or "").strip().upper()
-    contactor = str(
-        reported.get("contactor") or payload.get("contactor") or ""
-    ).strip().upper()
+    contactor = (
+        str(reported.get("contactor") or payload.get("contactor") or "").strip().upper()
+    )
 
     return (
         reported_output == "ON"
@@ -781,13 +825,17 @@ def _fresh_off_telemetry_timestamp(controller_id, asset_id, max_age_seconds=15):
     asset_code = asset_id.casefold()
 
     reported = cache.get(f"mqtt_reported_state:{controller_code}:{asset_code}")
-    reported_ts = reported.get("received_timestamp") if isinstance(reported, dict) else None
+    reported_ts = (
+        reported.get("received_timestamp") if isinstance(reported, dict) else None
+    )
     if isinstance(reported, dict) and _telemetry_reports_active_or_fault(reported):
         return None
 
     if isinstance(reported, dict):
         reported_state = str(reported.get("reported_state") or "").strip().upper()
-        payload = reported.get("payload") if isinstance(reported.get("payload"), dict) else {}
+        payload = (
+            reported.get("payload") if isinstance(reported.get("payload"), dict) else {}
+        )
         if (
             type(reported_ts) in (int, float)
             and 0 <= now_ts - reported_ts <= max_age_seconds
@@ -800,7 +848,11 @@ def _fresh_off_telemetry_timestamp(controller_id, asset_id, max_age_seconds=15):
             return reported_ts
 
     snapshot = cache.get(f"mqtt_state_timestamp:{controller_code}:{asset_code}")
-    if reported is None and isinstance(snapshot, dict) and snapshot.get("state") == "OFF":
+    if (
+        reported is None
+        and isinstance(snapshot, dict)
+        and snapshot.get("state") == "OFF"
+    ):
         ts = snapshot.get("timestamp")
         if type(ts) in (int, float) and 0 <= now_ts - ts <= max_age_seconds:
             return ts
@@ -808,7 +860,9 @@ def _fresh_off_telemetry_timestamp(controller_id, asset_id, max_age_seconds=15):
     return None
 
 
-def _db_fresh_off_telemetry_timestamp(controller_id, asset_id, after_ts, max_age_seconds=60):
+def _db_fresh_off_telemetry_timestamp(
+    controller_id, asset_id, after_ts, max_age_seconds=60
+):
     """Fallback to latest DB STATUS log when Redis cache has expired."""
     from treatment_process.models import StageBatchEventLog
 
@@ -830,15 +884,19 @@ def _db_fresh_off_telemetry_timestamp(controller_id, asset_id, after_ts, max_age
         return None
     payload = latest_status.parsed_payload
     state = str(payload.get("state") or "").strip().upper()
-    output = str(
-        payload.get("pump")
-        or payload.get("motor")
-        or payload.get("compressor")
-        or payload.get("stepper")
-        or payload.get("stepper_motor")
-        or payload.get("valve")
-        or ""
-    ).strip().upper()
+    output = (
+        str(
+            payload.get("pump")
+            or payload.get("motor")
+            or payload.get("compressor")
+            or payload.get("stepper")
+            or payload.get("stepper_motor")
+            or payload.get("valve")
+            or ""
+        )
+        .strip()
+        .upper()
+    )
     contactor = str(payload.get("contactor") or "").strip().upper()
     if (
         output in {"OFF", "CLOSED"}
@@ -849,6 +907,81 @@ def _db_fresh_off_telemetry_timestamp(controller_id, asset_id, after_ts, max_age
         and payload.get("feedback_valid") is not False
     ):
         return ts
+    return None
+
+
+def _compressor_command_conflict(stage, equipment, config, controller_id):
+    """Block starts and enable changes while busy. OFF remains available."""
+    from treatment_process.models import StageBatchEventLog
+
+    report = _get_fresh_reported_state(controller_id, equipment.code, 15)
+    if not report:
+        latest = StageBatchEventLog.objects.filter(
+            stage=stage, controller_id__iexact=controller_id,
+            device_id__iexact=equipment.code, message_type="STATUS",
+            received_at__gte=timezone.now() - timedelta(seconds=15),
+        ).order_by("-received_at", "-id").values_list("parsed_payload", flat=True).first()
+        report = {"payload": latest} if isinstance(latest, dict) else {}
+
+    payload = report.get("payload") or {}
+    fault = (
+        payload.get("fault_active") is True
+        or payload.get("feedback_valid") is False
+        or report.get("feedback_valid") is False
+        or str(report.get("reported_state") or payload.get("state")).upper() == "FAULT"
+    )
+    if (
+        fault or config.current_state == "ON"
+        or _telemetry_reports_active_or_fault(report)
+        or EquipmentManualExecution.objects.filter(
+            equipment=equipment, stage=stage, action="ON", ended_at__isnull=True
+        ).exists()
+    ):
+        return Response(
+            {
+                "success": False,
+                "detail": (
+                    "Compressor feedback is invalid or reports a fault."
+                    if fault else "Compressor is busy. Confirm OFF before retrying."
+                ),
+                "data": {
+                    "error_code": "COMPRESSOR_FAULT" if fault else "COMPRESSOR_BUSY",
+                    "config_id": config.id,
+                    "equipment_id": equipment.id,
+                    "asset_id": equipment.code,
+                    "current_state": config.current_state,
+                    "reported_state": report.get("reported_state") or payload.get("state"),
+                    "command_sent": False,
+                },
+            },
+            status=status.HTTP_409_CONFLICT,
+        )
+    return None
+
+
+def _recent_compressor_conflict(stage, controller_id, asset_id):
+    """Report conflicting compressor feedback within the fresh telemetry window."""
+    from treatment_process.models import StageBatchEventLog
+
+    samples = StageBatchEventLog.objects.filter(
+        stage=stage,
+        controller_id__iexact=controller_id,
+        device_id__iexact=asset_id,
+        message_type="STATUS",
+        received_at__gte=timezone.now() - timedelta(seconds=15),
+    ).order_by("-received_at", "-id").values_list("received_at", "parsed_payload")
+    for received_at, payload in samples:
+        if not isinstance(payload, dict):
+            continue
+        if _telemetry_reports_active_or_fault({"payload": payload}):
+            return {
+                "received_at": received_at.isoformat(),
+                "state": payload.get("state"),
+                "reason": payload.get("reason"),
+                "compressor": payload.get("compressor"),
+                "contactor": payload.get("contactor"),
+                "fault_active": payload.get("fault_active"),
+            }
     return None
 
 
@@ -1034,7 +1167,9 @@ def _read_controller_heartbeat(controller_id):
     import redis
     from django.conf import settings
 
-    heartbeat_key = f"iocl:controller:heartbeat:{str(controller_id or '').strip().casefold()}"
+    heartbeat_key = (
+        f"iocl:controller:heartbeat:{str(controller_id or '').strip().casefold()}"
+    )
     with redis.Redis.from_url(
         settings.REDIS_URL,
         decode_responses=True,
@@ -1624,7 +1759,9 @@ class ValveOnView(APIView):
                                 "id": other_eq.id,
                                 "name": other_eq.name,
                                 "code": other_eq.code,
-                                "current_state": other_cfg.current_state if other_cfg else None,
+                                "current_state": (
+                                    other_cfg.current_state if other_cfg else None
+                                ),
                             },
                         },
                     },
@@ -2733,7 +2870,9 @@ class ValveOffView(APIView):
                     return duplicate_response
 
                 if not _find_other_active_valve(stage, equipment, controller_id):
-                    running_comp = _has_running_compressor_on_stage(stage, controller_id)
+                    running_comp = _has_running_compressor_on_stage(
+                        stage, controller_id
+                    )
                     if running_comp:
                         comp_eq, comp_cfg = running_comp
                         return Response(
@@ -2750,7 +2889,9 @@ class ValveOffView(APIView):
                                         "id": comp_eq.id,
                                         "name": comp_eq.name,
                                         "code": comp_eq.code,
-                                        "current_state": comp_cfg.current_state if comp_cfg else None,
+                                        "current_state": (
+                                            comp_cfg.current_state if comp_cfg else None
+                                        ),
                                     },
                                 },
                             },
@@ -3386,6 +3527,7 @@ class _BasePumpStyleOnView(APIView):
 
     permission_classes = [IsAuthenticated]
     serializer_class = EquipmentOnOffSerializer
+    skipped_enable_status = "ALREADY_ENABLED"
     allowed_type_keywords = ("motor", "pump")
     invalid_type_detail = "This equipment is not a Motor/Pump."
     asset_title = "Motor"
@@ -3810,17 +3952,21 @@ class _BasePumpStyleOnView(APIView):
 
             from treatment_process.models import StageBatchEventLog
 
-            _reconcile_from_fresh_off_telemetry(
-                stage,
-                equipment,
-                config,
-                controller_id,
-                asset_id,
-                pending_key,
-                pending_off_key,
-            )
+            conflict = None
+            if self.asset_lower == "compressor" and _unresolved_asset_commands(stage, equipment).exists():
+                conflict = _recent_compressor_conflict(stage, controller_id, asset_id)
+            if not conflict:
+                _reconcile_from_fresh_off_telemetry(
+                    stage,
+                    equipment,
+                    config,
+                    controller_id,
+                    asset_id,
+                    pending_key,
+                    pending_off_key,
+                )
 
-            if _unresolved_asset_commands(stage, equipment).exists():
+            if conflict or _unresolved_asset_commands(stage, equipment).exists():
                 return Response(
                     {
                         "success": False,
@@ -3829,6 +3975,7 @@ class _BasePumpStyleOnView(APIView):
                             "controller_id": controller_id,
                             "asset_id": asset_id,
                             "config_id": config.id,
+                            **({"conflicting_feedback": conflict} if conflict else {}),
                             "error_code": "PHYSICAL_RECONCILIATION_REQUIRED",
                             "reconciliation_required": True,
                             "physical_state_confirmed": False,
@@ -3837,6 +3984,11 @@ class _BasePumpStyleOnView(APIView):
                     },
                     status=status.HTTP_409_CONFLICT,
                 )
+
+            if self.asset_lower == "compressor":
+                busy = _compressor_command_conflict(stage, equipment, config, controller_id)
+                if busy is not None:
+                    return busy
 
             interlock_error = self._validate_stage_interlocks(
                 stage, equipment, controller_id
@@ -3984,7 +4136,7 @@ class _BasePumpStyleOnView(APIView):
 
         skip_enable = self._should_skip_enable(controller_id, asset_id)
         if skip_enable:
-            enable_ack = {"status": "ALREADY_ENABLED", "accepted": True}
+            enable_ack = {"status": self.skipped_enable_status, "accepted": True}
         else:
             enable_ack, enable_err = self._execute_enable_step(
                 stage=stage,
@@ -4114,9 +4266,7 @@ class _BasePumpStyleOnView(APIView):
                     timeout=15,
                 )
 
-                on_payload = self._build_on_payload(
-                    asset_id, serializer.validated_data
-                )
+                on_payload = self._build_on_payload(asset_id, serializer.validated_data)
 
                 subscriber_count = publish_mqtt_command(
                     topic=command_topic,
@@ -5169,7 +5319,8 @@ class _BasePumpStyleOffView(APIView):
             reported = cache.get(f"mqtt_reported_state:{controller_code}:{asset_code}")
             reported_payload = (
                 reported.get("payload")
-                if isinstance(reported, dict) and isinstance(reported.get("payload"), dict)
+                if isinstance(reported, dict)
+                and isinstance(reported.get("payload"), dict)
                 else {}
             )
             reported_pump = (
@@ -5259,8 +5410,7 @@ class _BasePumpStyleOffView(APIView):
             {
                 "success": True,
                 "message": (
-                    f"{self.asset_title} OFF command acknowledged "
-                    "by the controller."
+                    f"{self.asset_title} OFF command acknowledged " "by the controller."
                 ),
                 "data": {
                     "request_id": request_id,
@@ -5863,8 +6013,11 @@ class _BaseSingleCommandAckView(APIView):
     invalid_type_detail = "Selected equipment is not a Level Sensor."
     asset_title = "Level Sensor"
     track_execution_on_enable = True
+    ack_processing_grace = 0
 
-    def _validate_stage_interlock(self, stage, equipment, config, controller_id, is_enable):
+    def _validate_stage_interlock(
+        self, stage, equipment, config, controller_id, is_enable
+    ):
         return None
 
     def _wait_for_sensor_ack(
@@ -5881,7 +6034,7 @@ class _BaseSingleCommandAckView(APIView):
         from django.core.cache import cache
         from django.utils.dateparse import parse_datetime
 
-        deadline = time.monotonic() + timeout_seconds
+        deadline = time.monotonic() + timeout_seconds + self.ack_processing_grace
         expected_topic = f"aquapod/test/{controller_id}/ack"
 
         while time.monotonic() < deadline:
@@ -5889,14 +6042,16 @@ class _BaseSingleCommandAckView(APIView):
                 ack_data = cache.get(cache_key)
             except Exception:
                 logger.exception(
-                    "Level sensor ACK cache read failed | Controller: %s | Asset: %s",
+                    "Equipment ACK cache read failed | Controller: %s | Asset: %s",
                     controller_id,
                     asset_id,
                 )
                 return None
 
             if isinstance(ack_data, dict):
-                ack_controller = str(ack_data.get("controller_id") or "").strip().casefold()
+                ack_controller = (
+                    str(ack_data.get("controller_id") or "").strip().casefold()
+                )
                 ack_asset = str(ack_data.get("asset_id") or "").strip().casefold()
                 ack_command = str(ack_data.get("command") or "").strip().upper()
                 ack_received_at = None
@@ -5914,7 +6069,9 @@ class _BaseSingleCommandAckView(APIView):
                     and ack_command == command
                     and ack_received_at is not None
                     and timezone.is_aware(ack_received_at)
-                    and sent_at <= ack_received_at <= sent_at + timedelta(seconds=timeout_seconds)
+                    and sent_at
+                    <= ack_received_at
+                    <= sent_at + timedelta(seconds=timeout_seconds)
                 ):
                     return ack_data
 
@@ -5961,7 +6118,10 @@ class _BaseSingleCommandAckView(APIView):
 
         if not asset_id or not controller_id:
             return Response(
-                {"success": False, "detail": "Asset or controller ID is not configured."},
+                {
+                    "success": False,
+                    "detail": "Asset or controller ID is not configured.",
+                },
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
@@ -6020,7 +6180,10 @@ class _BaseSingleCommandAckView(APIView):
 
             if not config.is_active:
                 return Response(
-                    {"success": False, "detail": f"{self.asset_title} configuration is inactive."},
+                    {
+                        "success": False,
+                        "detail": f"{self.asset_title} configuration is inactive.",
+                    },
                     status=status.HTTP_400_BAD_REQUEST,
                 )
 
@@ -6066,16 +6229,21 @@ class _BaseSingleCommandAckView(APIView):
             reported_enabled = (
                 reported.get("enabled") if isinstance(reported, dict) else None
             )
-            enabled_flag_cached = cache.get(_asset_enabled_cache_key(controller_id, asset_id)) is True
-            has_open_log = EquipmentManualExecution.objects.filter(
-                equipment=equipment,
-                stage=stage,
-                action="ON",
-                ended_at__isnull=True,
-            ).exists()
-
+            enabled_flag_cached = (
+                cache.get(_asset_enabled_cache_key(controller_id, asset_id)) is True
+            )
             if self.track_execution_on_enable:
-                if is_enable and config.current_state == "ON" and reported_enabled is not False:
+                has_open_log = EquipmentManualExecution.objects.filter(
+                    equipment=equipment,
+                    stage=stage,
+                    action="ON",
+                    ended_at__isnull=True,
+                ).exists()
+                if (
+                    is_enable
+                    and config.current_state == "ON"
+                    and reported_enabled is not False
+                ):
                     return Response(
                         {
                             "success": False,
@@ -6109,20 +6277,9 @@ class _BaseSingleCommandAckView(APIView):
                     )
             else:
                 if is_enable:
-                    if config.current_state == "ON" or has_open_log:
-                        return Response(
-                            {
-                                "success": False,
-                                "detail": f"{self.asset_title} is already ON.",
-                                "data": {
-                                    "config_id": config.id,
-                                    "asset_id": asset_id,
-                                    "current_state": config.current_state,
-                                },
-                            },
-                            status=status.HTTP_409_CONFLICT,
-                        )
-                    if (enabled_flag_cached or reported_enabled is True) and reported_enabled is not False:
+                    if (
+                        enabled_flag_cached or reported_enabled is True
+                    ) and reported_enabled is not False:
                         return Response(
                             {
                                 "success": False,
@@ -6136,20 +6293,6 @@ class _BaseSingleCommandAckView(APIView):
                             status=status.HTTP_400_BAD_REQUEST,
                         )
                 else:
-                    if config.current_state == "ON" or has_open_log:
-                        return Response(
-                            {
-                                "success": False,
-                                "detail": f"Turn OFF the {self.asset_title.lower()} before disabling it.",
-                                "data": {
-                                    "error_code": "COMPRESSOR_ACTIVE",
-                                    "config_id": config.id,
-                                    "asset_id": asset_id,
-                                    "current_state": config.current_state,
-                                },
-                            },
-                            status=status.HTTP_409_CONFLICT,
-                        )
                     if not enabled_flag_cached and reported_enabled is False:
                         return Response(
                             {
@@ -6244,6 +6387,7 @@ class _BaseSingleCommandAckView(APIView):
                         "controller_id": controller_id,
                         "command": command,
                         "command_status": "REJECTED",
+                        "error_code": ack.get("reason") or "COMMAND_REJECTED",
                         "ack_status": ack.get("status"),
                         "reason": ack.get("reason"),
                         "command_acknowledged": True,
@@ -6259,6 +6403,10 @@ class _BaseSingleCommandAckView(APIView):
 
         with transaction.atomic():
             config = StageEquipmentConfig.objects.select_for_update().get(pk=config.id)
+            if config.enabled_at is None or config.enabled_at < ack_time:
+                StageEquipmentConfig.record_enabled(
+                    stage.pk, equipment.pk, is_enable, ack_time, "ack"
+                )
             if not self.track_execution_on_enable:
                 if is_enable:
                     cache.set(enabled_key, True, timeout=3600)
@@ -6295,7 +6443,12 @@ class _BaseSingleCommandAckView(APIView):
                 config.start_time = local_ack_time.time()
                 config.end_time = None
                 config.save(
-                    update_fields=["current_state", "start_time", "end_time", "updated_at"]
+                    update_fields=[
+                        "current_state",
+                        "start_time",
+                        "end_time",
+                        "updated_at",
+                    ]
                 )
                 cache.set(enabled_key, True, timeout=3600)
                 response_status = status.HTTP_201_CREATED
@@ -6386,7 +6539,9 @@ class _BaseValveCommandView(_BaseSingleCommandAckView):
     asset_title = "Valve"
     track_execution_on_enable = True
 
-    def _validate_stage_interlock(self, stage, equipment, config, controller_id, is_enable):
+    def _validate_stage_interlock(
+        self, stage, equipment, config, controller_id, is_enable
+    ):
         if is_enable:
             blocking = _find_other_active_valve(stage, equipment, controller_id)
             if blocking:
@@ -6405,7 +6560,9 @@ class _BaseValveCommandView(_BaseSingleCommandAckView):
                                 "id": other_eq.id,
                                 "name": other_eq.name,
                                 "code": other_eq.code,
-                                "current_state": other_cfg.current_state if other_cfg else None,
+                                "current_state": (
+                                    other_cfg.current_state if other_cfg else None
+                                ),
                             },
                         },
                     },
@@ -6432,7 +6589,9 @@ class _BaseValveCommandView(_BaseSingleCommandAckView):
                                 "id": comp_eq.id,
                                 "name": comp_eq.name,
                                 "code": comp_eq.code,
-                                "current_state": comp_cfg.current_state if comp_cfg else None,
+                                "current_state": (
+                                    comp_cfg.current_state if comp_cfg else None
+                                ),
                             },
                         },
                     },
@@ -6459,7 +6618,15 @@ class _BaseCompressorCommandView(_BaseSingleCommandAckView):
     asset_title = "Compressor"
     track_execution_on_enable = False
 
-    def _validate_stage_interlock(self, stage, equipment, config, controller_id, is_enable):
+    # Allow time for a timely ACK to commit without accepting a stale ACK.
+    ack_processing_grace = 2
+
+    def _validate_stage_interlock(
+        self, stage, equipment, config, controller_id, is_enable
+    ):
+        conflict = _compressor_command_conflict(stage, equipment, config, controller_id)
+        if conflict is not None:
+            return conflict
         if is_enable:
             return _ensure_compressor_valve_interlock(stage, controller_id)
         return None
@@ -7951,6 +8118,7 @@ class AssetOverviewAPIView(APIView):
             }
         )
 
+
 class MixingMotorOnAPIView(APIView):
 
     def post(self, request):
@@ -7959,7 +8127,7 @@ class MixingMotorOnAPIView(APIView):
             return Response(
                 {
                     "success": False,
-                    "message": "Authentication required. Please log in."
+                    "message": "Authentication required. Please log in.",
                 },
                 status=status.HTTP_401_UNAUTHORIZED,
             )
@@ -8119,17 +8287,9 @@ class MixingMotorOnAPIView(APIView):
         # 7. CHECK EXISTING MANUAL REQUEST
         # =========================================
 
-        pending_key = (
-            f"manual_motor_pending:"
-            f"{controller_code}:"
-            f"{asset_code}"
-        )
+        pending_key = f"manual_motor_pending:" f"{controller_code}:" f"{asset_code}"
 
-        active_key = (
-            f"manual_motor_active:"
-            f"{controller_code}:"
-            f"{asset_code}"
-        )
+        active_key = f"manual_motor_active:" f"{controller_code}:" f"{asset_code}"
 
         if cache.get(pending_key) or cache.get(active_key):
 
@@ -8222,9 +8382,7 @@ class MixingMotorOnAPIView(APIView):
                 "command": "ENABLE",
             }
 
-            enable_topic = (
-                f"aquapod/test/{stage.controller_id}/asset/set"
-            )
+            enable_topic = f"aquapod/test/{stage.controller_id}/asset/set"
 
             publish_result = publish_mqtt_command(
                 topic=enable_topic,
@@ -8234,15 +8392,12 @@ class MixingMotorOnAPIView(APIView):
 
             if not publish_result:
 
-                raise RuntimeError(
-                    "Failed to queue ENABLE command"
-                )
+                raise RuntimeError("Failed to queue ENABLE command")
 
         except Exception:
 
             logger.exception(
-                "MANUAL MOTOR REQUEST FAILED | "
-                "Controller: %s | Asset: %s",
+                "MANUAL MOTOR REQUEST FAILED | " "Controller: %s | Asset: %s",
                 controller_id,
                 asset_id,
             )
@@ -8297,6 +8452,7 @@ class MixingMotorOnAPIView(APIView):
             status=status.HTTP_202_ACCEPTED,
         )
 
+
 class MixingMotorOffAPIView(APIView):
 
     def post(self, request):
@@ -8312,27 +8468,21 @@ class MixingMotorOffAPIView(APIView):
             return Response(
                 {
                     "success": False,
-                    "message": "stage_id and equipment_id are required."
+                    "message": "stage_id and equipment_id are required.",
                 },
-                status=status.HTTP_400_BAD_REQUEST
+                status=status.HTTP_400_BAD_REQUEST,
             )
 
         # =========================================
         # 2. CHECK TREATMENT STAGE
         # =========================================
 
-        stage = TreatmentStage.objects.filter(
-            id=stage_id,
-            is_active=True
-        ).first()
+        stage = TreatmentStage.objects.filter(id=stage_id, is_active=True).first()
 
         if not stage:
             return Response(
-                {
-                    "success": False,
-                    "message": "Treatment stage not found or inactive."
-                },
-                status=status.HTTP_404_NOT_FOUND
+                {"success": False, "message": "Treatment stage not found or inactive."},
+                status=status.HTTP_404_NOT_FOUND,
             )
 
         controller_id = stage.controller_id
@@ -8344,11 +8494,8 @@ class MixingMotorOffAPIView(APIView):
 
         if stage.controller_status != "ONLINE":
             return Response(
-                {
-                    "success": False,
-                    "message": "Controller is offline."
-                },
-                status=status.HTTP_400_BAD_REQUEST
+                {"success": False, "message": "Controller is offline."},
+                status=status.HTTP_400_BAD_REQUEST,
             )
 
         # =========================================
@@ -8356,24 +8503,17 @@ class MixingMotorOffAPIView(APIView):
         # =========================================
 
         equipment_config = (
-            StageEquipmentConfig.objects
-            .select_related("equipment", "stage")
+            StageEquipmentConfig.objects.select_related("equipment", "stage")
             .filter(
-                stage=stage,
-                equipment_id=equipment_id,
-                is_active=True,
-                status="ACTIVE"
+                stage=stage, equipment_id=equipment_id, is_active=True, status="ACTIVE"
             )
             .first()
         )
 
         if not equipment_config:
             return Response(
-                {
-                    "success": False,
-                    "message": "Active motor configuration not found."
-                },
-                status=status.HTTP_404_NOT_FOUND
+                {"success": False, "message": "Active motor configuration not found."},
+                status=status.HTTP_404_NOT_FOUND,
             )
 
         asset_id = equipment_config.equipment.code
@@ -8385,11 +8525,8 @@ class MixingMotorOffAPIView(APIView):
 
         if not asset_code.endswith("_motor1"):
             return Response(
-                {
-                    "success": False,
-                    "message": "This API is only for the mixing motor."
-                },
-                status=status.HTTP_400_BAD_REQUEST
+                {"success": False, "message": "This API is only for the mixing motor."},
+                status=status.HTTP_400_BAD_REQUEST,
             )
 
         # =========================================
@@ -8398,11 +8535,8 @@ class MixingMotorOffAPIView(APIView):
 
         if equipment_config.current_state != "ON":
             return Response(
-                {
-                    "success": False,
-                    "message": "Motor is already OFF."
-                },
-                status=status.HTTP_400_BAD_REQUEST
+                {"success": False, "message": "Motor is already OFF."},
+                status=status.HTTP_400_BAD_REQUEST,
             )
 
         # =========================================
@@ -8414,7 +8548,7 @@ class MixingMotorOffAPIView(APIView):
                 equipment=equipment_config.equipment,
                 stage=stage,
                 action="ON",
-                ended_at__isnull=True
+                ended_at__isnull=True,
             )
             .order_by("-created_at")
             .first()
@@ -8450,41 +8584,30 @@ class MixingMotorOffAPIView(APIView):
             return Response(
                 {
                     "success": False,
-                    "message": "No active manual motor execution found."
+                    "message": "No active manual motor execution found.",
                 },
-                status=status.HTTP_404_NOT_FOUND
+                status=status.HTTP_404_NOT_FOUND,
             )
 
         # =========================================
         # 8. CHECK EXISTING OFF REQUEST
         # =========================================
 
-        pending_key = (
-            f"manual_motor_off_pending:"
-            f"{controller_code}:{asset_code}"
-        )
+        pending_key = f"manual_motor_off_pending:" f"{controller_code}:{asset_code}"
 
         if cache.get(pending_key):
             return Response(
-                {
-                    "success": False,
-                    "message": "Motor OFF command is already pending."
-                },
-                status=status.HTTP_409_CONFLICT
+                {"success": False, "message": "Motor OFF command is already pending."},
+                status=status.HTTP_409_CONFLICT,
             )
 
         # =========================================
         # 9. PREPARE OFF COMMAND
         # =========================================
 
-        off_payload = {
-            "asset_id": asset_id,
-            "command": "OFF"
-        }
+        off_payload = {"asset_id": asset_id, "command": "OFF"}
 
-        off_topic = (
-            f"aquapod/test/{controller_id}/asset/set"
-        )
+        off_topic = f"aquapod/test/{controller_id}/asset/set"
 
         # =========================================
         # 10. STORE PENDING REQUEST
@@ -8502,44 +8625,32 @@ class MixingMotorOffAPIView(APIView):
 
         try:
 
-            cache.set(
-                pending_key,
-                pending_data,
-                timeout=300
-            )
+            cache.set(pending_key, pending_data, timeout=300)
 
             # =========================================
             # 11. PUBLISH OFF COMMAND
             # =========================================
 
             publish_result = publish_mqtt_command(
-                topic=off_topic,
-                payload=json.dumps(off_payload),
-                qos=1
+                topic=off_topic, payload=json.dumps(off_payload), qos=1
             )
 
             if publish_result is None:
-                raise RuntimeError(
-                    "Failed to queue OFF command."
-                )
+                raise RuntimeError("Failed to queue OFF command.")
 
         except Exception:
 
             cache.delete(pending_key)
 
             logger.exception(
-                "MANUAL MOTOR OFF COMMAND FAILED | "
-                "Controller: %s | Asset: %s",
+                "MANUAL MOTOR OFF COMMAND FAILED | " "Controller: %s | Asset: %s",
                 controller_id,
-                asset_id
+                asset_id,
             )
 
             return Response(
-                {
-                    "success": False,
-                    "message": "Failed to publish motor OFF command."
-                },
-                status=status.HTTP_500_INTERNAL_SERVER_ERROR
+                {"success": False, "message": "Failed to publish motor OFF command."},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
 
         # =========================================
@@ -8551,16 +8662,13 @@ class MixingMotorOffAPIView(APIView):
             "Execution ID: %s | Controller: %s | Asset: %s",
             manual_execution.id,
             controller_id,
-            asset_id
+            asset_id,
         )
 
         return Response(
             {
                 "success": True,
-                "message": (
-                    "Motor OFF command sent. "
-                    "Waiting for acknowledgement."
-                ),
+                "message": ("Motor OFF command sent. " "Waiting for acknowledgement."),
                 "data": {
                     "execution_id": manual_execution.id,
                     "stage_id": stage.id,
@@ -8568,8 +8676,308 @@ class MixingMotorOffAPIView(APIView):
                     "controller_id": controller_id,
                     "asset_id": asset_id,
                     "command": "OFF",
-                    "status": "ACK_PENDING"
-                }
+                    "status": "ACK_PENDING",
+                },
             },
-            status=status.HTTP_202_ACCEPTED
+            status=status.HTTP_202_ACCEPTED,
+        )
+
+
+class _FlocculationDosingMixin:
+    """Validate the exact stage/asset pair before entering a command workflow."""
+
+    controller_id = "Controller006"
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, equipment_id):
+        asset, command = self.asset, self.command
+        payload = {"asset_id": f"controller006_{asset}", "command": command}
+        if asset == "stepper" and command == "ON":
+            payload["delay_us"] = 1000
+        if not 0 < equipment_id < 2**63:
+            return Response({"detail": "Invalid equipment ID."}, status=400)
+
+        serializer = EquipmentStageIdSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        extra_fields = set(request.data) - {"stage_id"}
+        if extra_fields and (
+            extra_fields != set(payload)
+            or any(request.data[key] != value for key, value in payload.items())
+        ):
+            return Response(
+                {"detail": "Send stage_id alone or with the exact command payload."},
+                status=400,
+            )
+
+        stages = TreatmentStage.objects.filter(
+            pk=serializer.validated_data["stage_id"],
+            controller_id__iexact=self.controller_id,
+            is_active=True,
+            equipments__id=equipment_id,
+            equipments__code__iexact=payload["asset_id"],
+            equipments__is_active=True,
+        )
+        if not request.user.is_staff:
+            stages = stages.filter(user=request.user)
+        stage = stages.first()
+        if not stage:
+            return Response({"detail": "Stage or assigned equipment unavailable."}, status=404)
+        if stage.controller_status != "ONLINE":
+            return Response({"detail": "Controller is offline."}, status=409)
+        if StageBatch.objects.filter(stage=stage, status="RUNNING").exists():
+            return Response({"detail": "A treatment batch is running."}, status=409)
+
+        if command != "ENABLE":
+            config = StageEquipmentConfig.objects.filter(
+                stage=stage, equipment_id=equipment_id
+            ).first()
+            if not config:
+                return Response({"detail": "Enable the equipment first."}, status=409)
+            if not config.is_active or config.status != "ACTIVE":
+                return Response({"detail": "Equipment configuration is inactive."}, status=409)
+            if command == "ON" and config.enabled is False:
+                return Response({"detail": "Enable the equipment first."}, status=409)
+
+        if command == "DISABLE":
+            return self._submit_disable(payload)
+        return super().post(request, equipment_id)
+
+    def _submit_disable(self, payload):
+        topic = topics.ASSET_CONTROL.format(self.controller_id)
+        try:
+            listeners = publish_mqtt_command(topic=topic, payload=json.dumps(payload), qos=1)
+        except RedisError:
+            listeners = 0
+        if not listeners:
+            return Response({"detail": "MQTT worker unavailable."}, status=503)
+        return Response(
+            {"status": "submitted", "topic": topic, "payload": payload}, status=202
+        )
+
+
+class _FlocculationEnableView(_FlocculationDosingMixin, _BaseSingleCommandAckView):
+    command = "ENABLE"
+    # Arming these devices does not start a manual run.
+    track_execution_on_enable = False
+    invalid_type_detail = "Equipment type does not match this asset."
+
+
+class _FlocculationOnView(_FlocculationDosingMixin, _BasePumpStyleOnView):
+    command = "ON"
+    skipped_enable_status = "NOT_REQUESTED"
+
+    def _should_skip_enable(self, controller_id, asset_id):
+        # Controller006 has a separate ENABLE endpoint. Send only the requested ON.
+        return True
+
+    def _build_on_payload(self, asset_id, validated_data):
+        payload = super()._build_on_payload(asset_id, validated_data)
+        if self.asset == "stepper":
+            payload["delay_us"] = 1000
+        return payload
+
+    def _extra_on_response_data(self, validated_data):
+        return {"delay_us": 1000} if self.asset == "stepper" else {}
+
+
+class FlocculationDosingInletPumpEnableAPIView(_FlocculationEnableView):
+    asset = "inletpump"
+    asset_title = "Inlet Pump"
+    allowed_type_keyword = "pump"
+
+
+class FlocculationDosingInletPumpOnAPIView(_FlocculationOnView):
+    asset = "inletpump"
+    asset_title = "Inlet Pump"
+    asset_lower = "inlet pump"
+    asset_upper = "INLET_PUMP"
+    allowed_type_keywords = ("pump",)
+    invalid_type_detail = "Expected Inlet Pump equipment."
+
+
+class FlocculationDosingInletPumpOffAPIView(_FlocculationDosingMixin, MotorOffView):
+    asset = "inletpump"
+    command = "OFF"
+    asset_title = "Inlet Pump"
+    asset_lower = "inlet pump"
+    asset_upper = "INLET_PUMP"
+
+
+class FlocculationDosingInletPumpDisableAPIView(_FlocculationDosingMixin, APIView):
+    asset = "inletpump"
+    command = "DISABLE"
+
+
+class FlocculationDosingOutletPumpEnableAPIView(_FlocculationEnableView):
+    asset = "outletpump"
+    asset_title = "Outlet Pump"
+    allowed_type_keyword = "pump"
+
+
+class FlocculationDosingOutletPumpOnAPIView(_FlocculationOnView):
+    asset = "outletpump"
+    asset_title = "Outlet Pump"
+    asset_lower = "outlet pump"
+    asset_upper = "OUTLET_PUMP"
+    allowed_type_keywords = ("pump",)
+    invalid_type_detail = "Expected Outlet Pump equipment."
+
+
+class FlocculationDosingOutletPumpOffAPIView(_FlocculationDosingMixin, MotorOffView):
+    asset = "outletpump"
+    command = "OFF"
+    asset_title = "Outlet Pump"
+    asset_lower = "outlet pump"
+    asset_upper = "OUTLET_PUMP"
+
+
+class FlocculationDosingOutletPumpDisableAPIView(_FlocculationDosingMixin, APIView):
+    asset = "outletpump"
+    command = "DISABLE"
+
+
+class FlocculationDosingCompressorEnableAPIView(_FlocculationDosingMixin, CompressorEnableView):
+    asset = "compressor"
+
+
+class FlocculationDosingCompressorOnAPIView(_FlocculationOnView):
+    asset = "compressor"
+    asset_title = "Compressor"
+    asset_lower = "compressor"
+    asset_upper = "COMPRESSOR"
+    allowed_type_keywords = ("compressor",)
+    invalid_type_detail = "Expected Compressor equipment."
+
+    def _validate_stage_interlocks(self, stage, equipment, controller_id):
+        return _ensure_compressor_valve_interlock(stage, controller_id)
+
+
+class FlocculationDosingCompressorOffAPIView(_FlocculationDosingMixin, CompressorOffView):
+    asset = "compressor"
+    command = "OFF"
+
+
+class FlocculationDosingCompressorDisableAPIView(_FlocculationDosingMixin, APIView):
+    asset = "compressor"
+    command = "DISABLE"
+
+
+class FlocculationDosingStepperEnableAPIView(_FlocculationEnableView):
+    asset = "stepper"
+    asset_title = "Stepper Motor"
+    allowed_type_keyword = "motor"
+
+
+class FlocculationDosingStepperOnAPIView(_FlocculationOnView):
+    asset = "stepper"
+    asset_title = "Stepper Motor"
+    asset_lower = "stepper motor"
+    asset_upper = "STEPPER_MOTOR"
+    allowed_type_keywords = ("motor",)
+    invalid_type_detail = "Expected Stepper Motor equipment."
+
+
+class FlocculationDosingStepperOffAPIView(_FlocculationDosingMixin, StepperMotorOffView):
+    asset = "stepper"
+    command = "OFF"
+
+
+class FlocculationDosingStepperDisableAPIView(_FlocculationDosingMixin, APIView):
+    asset = "stepper"
+    command = "DISABLE"
+
+
+class EquipmentStatusAPIView(APIView):
+    """Read controller feedback without publishing a command."""
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, equipment_id, stage_id=None):
+        params = request.query_params
+        if stage_id is not None:
+            if "stage_id" in params and params["stage_id"] != str(stage_id):
+                return Response({"detail": "Conflicting stage IDs."}, status=400)
+            params = {"stage_id": stage_id}
+        serializer = EquipmentStageIdSerializer(data=params)
+        serializer.is_valid(raise_exception=True)
+        if not 0 < equipment_id < 2**63:
+            return Response({"detail": "Invalid equipment ID."}, status=400)
+        stages = TreatmentStage.objects.filter(is_active=True)
+        if not request.user.is_staff:
+            stages = stages.filter(user=request.user)
+        stage = get_object_or_404(stages, pk=serializer.validated_data["stage_id"])
+        equipment = get_object_or_404(
+            Equipment.objects.filter(
+                Q(treatment_stages=stage) | Q(stage_configurations__stage=stage)
+            ).distinct(),
+            pk=equipment_id,
+            is_active=True,
+        )
+        config = StageEquipmentConfig.objects.filter(
+            stage=stage, equipment=equipment, is_active=True
+        ).only("enabled", "enabled_at", "enabled_source", "current_state").first()
+        try:
+            report = _get_fresh_reported_state(stage.controller_id, equipment.code, 15) or {}
+        except RedisError:
+            report = {}
+
+        received = report.get("received_timestamp")
+        if not isinstance(received, (int, float)) or not (
+            0 <= timezone.now().timestamp() - received <= 15
+        ):
+            report = {}
+        payload = report.get("payload") or {}
+        enabled = config.enabled if config else None
+        enabled_at = config.enabled_at if config else None
+        source = config.enabled_source if config else None
+        valid = report.get("feedback_valid") is not False
+        if (
+            valid and isinstance(report.get("enabled"), bool)
+            and (enabled_at is None or received >= enabled_at.timestamp())
+        ):
+            enabled = report["enabled"]
+            enabled_at = datetime.fromtimestamp(received, tz=timezone.get_current_timezone())
+            source = "telemetry"
+
+        # A stored confirmation describes the button, not live permission to start.
+        action = None
+        if (
+            enabled is not None and valid and stage.controller_status == "ONLINE"
+            and payload.get("fault_active") is not True
+            and report.get("reported_state") != "FAULT"
+        ):
+            action = "DISABLE" if enabled else "ENABLE"
+
+        # A running output needs a stop control independent of enable/disable.
+        running = (
+            valid and report.get("reported_output_state") == "ON"
+            and payload.get("compressor") == "ON" and payload.get("contactor") == "ON"
+            and payload.get("fault_active") is False
+        )
+        if running or (config and config.current_state == "ON" and equipment.code.casefold().endswith("_compressor")):
+            action = None
+        unresolved = _unresolved_asset_commands(stage, equipment).exists()
+        return Response(
+            {
+                "success": True,
+                "data": {
+                    "equipment_id": equipment.id,
+                    "stage_id": stage.id,
+                    "controller_id": stage.controller_id,
+                    "controller_status": stage.controller_status,
+                    "asset_id": equipment.code,
+                    "enabled": enabled,
+                    "enabled_at": enabled_at.isoformat() if enabled_at else None,
+                    "enabled_source": source,
+                    "button_action": action,
+                    "operation_action": "OFF" if running else None,
+                    "reconciliation_required": unresolved,
+                    "button_source": source if action else None,
+                    "state": report.get("reported_state"),
+                    "fault_active": payload.get("fault_active"),
+                    "reason": payload.get("reason"),
+                    "received_at": report.get("received_at"),
+                },
+            },
+            headers={"Cache-Control": "no-store"},
         )

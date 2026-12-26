@@ -12,6 +12,7 @@ from django.db import close_old_connections, transaction
 from .topics import (
     CONTROLLER_HEARTBEAT_TIMEOUT_SECONDS,
     MQTT_SUBSCRIPTION_TOPICS,
+    WAST_WATER_ACK,
     DEVICE_STATUS,
     is_print_suppressed_topic,
 )
@@ -24,7 +25,7 @@ from treatment_process.models import (
 )
 from mqtt.redis_bus import redis_bus, publish_mqtt_command
 import redis
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from alerts.models import AlertType, Alert
 
@@ -56,6 +57,60 @@ UNRESOLVED_EVENT_REASONS = (
     "RECONCILIATION_REQUIRED",
     "EXECUTION_RECONCILIATION_REQUIRED",
 )
+
+
+def reconcile_running_compressor(config):
+    """Under the config row lock, record observed running without attributing a start."""
+    stage, equipment = config.stage, config.equipment
+    asset = equipment.code.casefold()
+    if (
+        not asset.endswith("_compressor") or not stage.is_active
+        or stage.controller_status != "ONLINE" or not equipment.is_active
+        or not config.is_active or config.status != "ACTIVE"
+        or config.current_state != "OFF"
+    ):
+        return False
+    timeout = StageBatchEventLog.objects.filter(
+        stage=stage, equipment=equipment, message_type="ACK",
+        reason="RECONCILIATION_REQUIRED",
+    ).order_by("-received_at", "-id").first()
+    if not timeout or timeout.event != "ON_ACK_TIMEOUT":
+        return False
+
+    now = timezone.now()
+    samples = list(StageBatchEventLog.objects.filter(
+        stage=stage, controller_id__iexact=stage.controller_id,
+        device_id__iexact=asset, message_type="STATUS",
+        received_at__gt=max(timeout.received_at, now - timedelta(seconds=15)),
+    ).order_by("-received_at", "-id"))
+    if (
+        len(samples) < 3
+        or not 0 <= (now - samples[0].received_at).total_seconds() <= 5
+        or (samples[0].received_at - samples[-1].received_at).total_seconds() < 4
+    ):
+        return False
+    for sample in samples:
+        data = sample.parsed_payload
+        if (
+            not isinstance(data, dict) or sample.event != "ASSET_STATUS"
+            or sample.topic != f"aquapod/test/{stage.controller_id}/status"
+            or str(data.get("asset_id")).casefold() != asset
+            or str(data.get("controller_id")).casefold() != stage.controller_id.casefold()
+            or data.get("state") != "RUNNING" or data.get("compressor") != "ON"
+            or data.get("contactor") != "ON" or data.get("fault_active") is not False
+            or data.get("feedback_valid", True) is not True
+            or data.get("contactor_active", True) is not True
+            or data.get("completion_pending", False) is not False
+        ):
+            return False
+
+    # Do not invent a start time, acknowledge the timed-out request or remove its guard.
+    config.current_state = "ON"
+    config.start_time = None
+    config.end_time = None
+    config.save(update_fields=["current_state", "start_time", "end_time", "updated_at"])
+    logger.info("Observed running compressor config %s after timeout %s", config.pk, timeout.pk)
+    return True
 
 
 def auto_remove_unresolved_records(
@@ -127,24 +182,29 @@ class MQTTService:
         self.client = MQTTClient()
         self._started = False
 
-        self.publisher = MQTTPublisher(self.client)
+        # The MQTT network loop invokes handlers synchronously. Isolate command
+        # publishing and ACKs from slow telemetry transactions and logging.
+        self.command_client = MQTTClient()
+        self.publisher = MQTTPublisher(self.command_client)
         self.subscriber = MQTTSubscriber(self.client)
-
-        # Set the main message handler
+        self.ack_subscriber = MQTTSubscriber(self.command_client)
         self.subscriber.set_message_handler(self.handle_device_message)
-
-        # Register each subscription once, before connecting.
-        for topic in dict.fromkeys(
-            [*MQTT_SUBSCRIPTION_TOPICS, "aquapod/test/+/completion"]
-        ):
-            self.subscriber.subscribe(topic, qos=1)
+        self.ack_subscriber.set_message_handler(self.handle_device_message)
+        for topic in dict.fromkeys(MQTT_SUBSCRIPTION_TOPICS):
+            subscriber = self.ack_subscriber if topic == WAST_WATER_ACK else self.subscriber
+            subscriber.subscribe(topic, qos=1)
 
     def start(self):
         """Start the MQTT service."""
         if self._started:
             logger.warning("MQTT service is already running.")
             return
-        self.client.connect()
+        self.command_client.connect()
+        try:
+            self.client.connect()
+        except Exception:
+            self.command_client.disconnect()
+            raise
 
         self._started = True
         logger.info(
@@ -157,8 +217,11 @@ class MQTTService:
         if not self._started:
             return
 
-        self.client.disconnect()
-        self._started = False
+        try:
+            self.client.disconnect()
+        finally:
+            self.command_client.disconnect()
+            self._started = False
         logger.info("MQTT service stopped successfully.")
 
     # ------------------------------------------------------------------
@@ -400,6 +463,10 @@ class MQTTService:
                 )
 
                 if is_asset_ack:
+                    if ack_equipment_id and ack_accepted and command in {"ENABLE", "DISABLE"}:
+                        StageEquipmentConfig.record_enabled(
+                            stage.pk, ack_equipment_id, command == "ENABLE", received_at, "ack"
+                        )
 
                     ack_data = {
                         "topic": topic,
@@ -434,7 +501,12 @@ class MQTTService:
                     )
 
                     def cache_asset_ack():
-
+                        logger.info(
+                            "ACK processing | Controller: %s | Asset: %s | Command: %s | "
+                            "Received: %s | Delay ms: %.0f",
+                            controller_id, asset_id, command, received_at,
+                            (timezone.now() - received_at).total_seconds() * 1000,
+                        )
                         try:
 
                             cache.set(
@@ -1795,6 +1867,10 @@ class MQTTService:
                 },
                 timeout=15,
             )
+            if config and asset.get("feedback_valid") is not False:
+                StageEquipmentConfig.record_enabled(
+                    stage.pk, config.equipment_id, enabled_flag, received_at, "telemetry"
+                )
             logger.info(
                 "REPORTED TELEMETRY CACHED | Controller: %s | Asset: %s | Key: %s | Config: %s",
                 controller_id,
@@ -2720,6 +2796,13 @@ class MQTTService:
                             and not on_confirmed
                             and not has_open_manual_on
                         ):
+                            if (
+                                event == "ASSET_STATUS" and not stale_rtc
+                                and not pending_on and not pending_off
+                                and asset_code.endswith("_compressor")
+                                and reconcile_running_compressor(config)
+                            ):
+                                continue
                             cache.delete(state_timestamp_key)
                             continue
                     finalize = []
@@ -4064,4 +4147,4 @@ class MQTTService:
 
     @property
     def is_connected(self):
-        return self.client.is_connected
+        return self.command_client.subscriptions_ready and self.client.is_connected
