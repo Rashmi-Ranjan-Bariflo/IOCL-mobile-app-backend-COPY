@@ -66,3 +66,60 @@ class MQTTSubscriptionTests(SimpleTestCase):
         topics = {call.kwargs["topic"] for call in telemetry.subscribe.call_args_list}
         self.assertEqual(topics, set(MQTT_SUBSCRIPTION_TOPICS) - {WAST_WATER_ACK})
         self.assertIs(service.publisher.client, commands)
+
+
+class Controller006HeartbeatTests(SimpleTestCase):
+    @patch("mqtt.service.StageEquipmentConfig.objects")
+    @patch("mqtt.service.TreatmentStage.objects")
+    @patch("mqtt.service.redis_bus.client")
+    def test_fault_and_recovery(self, redis, stages, configs):
+        stage = SimpleNamespace(pk=6, controller_status="ONLINE", name="Flocculation")
+        stages.filter.return_value.first.return_value = stage
+        update = stages.filter.return_value.exclude.return_value.update
+        update.return_value = 1
+        configs.filter.return_value.update.return_value = 0
+        for heartbeat, expected in (("FAULT", "OFFLINE"), ("ALIVE", "ONLINE")):
+            MQTTService.handle_heartbeat_message(
+                Mock(), {"controller_id": "controller006", "heartbeat": heartbeat},
+                "Controller006",
+            )
+            update.assert_called_with(controller_status=expected)
+            stage.controller_status = expected
+
+    @patch("equipment.views._read_controller_heartbeat")
+    @patch("equipment.views.TreatmentStage.objects")
+    def test_all_manual_routes_require_live_heartbeat(self, stages, heartbeat):
+        from django.urls import resolve
+        from .views import _read_controller_availability
+
+        stages.filter.return_value.first.return_value = SimpleNamespace(controller_status="ONLINE")
+        request = SimpleNamespace(data={"stage_id": 6}, user=SimpleNamespace(is_staff=True))
+        for value in ("FAULT", None, "UNKNOWN"):
+            heartbeat.return_value = value
+            for asset in ("inletpump", "outletpump", "compressor", "stepper"):
+                for action in ("enable", "on", "off", "disable"):
+                    path = f"/equipment/flocculation-dosing/{asset}/112/{action}/"
+                    with self.subTest(path=path, heartbeat=value):
+                        view = resolve(path).func.view_class()
+                        self.assertEqual(view.post(request, 112).status_code, 409)
+        heartbeat.return_value = "FAULT"
+        self.assertEqual(_read_controller_availability("Controller008"), "ONLINE")
+        heartbeat.return_value = "ALIVE"
+        self.assertEqual(_read_controller_availability("Controller006"), "ONLINE")
+
+    @patch("mqtt.publisher.redis_bus.client")
+    def test_queued_command_rechecks_heartbeat(self, redis):
+        from mqtt.publisher import MQTTPublisher
+
+        client = Mock()
+        publisher = MQTTPublisher(client)
+        topic = "aquapod/test/Controller006/asset/set"
+        with self.assertLogs("mqtt.publisher", level="ERROR"):
+            for value in ("FAULT", None):
+                redis.get.return_value = value
+                with self.assertRaises(ConnectionError):
+                    publisher.publish(topic, "{}")
+        client.publish.assert_not_called()
+        redis.get.return_value = "ALIVE"
+        publisher.publish(topic, "{}")
+        client.publish.assert_called_once()

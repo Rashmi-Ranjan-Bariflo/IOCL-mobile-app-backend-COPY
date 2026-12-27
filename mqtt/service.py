@@ -4,6 +4,8 @@ import json
 from equipment.models import EquipmentManualExecution
 
 from .client import MQTTClient
+from .heartbeat import controller_is_online
+from .reconciliation import TIMEOUTS, confirmed_off, reconcile_after_status
 from .publisher import MQTTPublisher
 from .subscriber import MQTTSubscriber
 from django.utils import timezone
@@ -134,6 +136,8 @@ def auto_remove_unresolved_records(
         qs = qs.filter(received_at__lte=before_dt)
     if exclude_pk is not None:
         qs = qs.exclude(pk=exclude_pk)
+    # Controller006 command timeouts must retain their audit trail.
+    qs = qs.exclude(controller_id__iexact="Controller006", event__in=TIMEOUTS)
     deleted_count, _ = qs.delete()
     return deleted_count
 
@@ -165,7 +169,7 @@ def measure_execution(func):
                 isinstance(arg, str) and is_print_suppressed_topic(arg)
                 for arg in args[1:]
             )
-            if not suppress_print:
+            if not suppress_print and func.__name__ != "handle_ack_message":
                 print(
                     f"\nMQTT PERFORMANCE | "
                     f"Handler: {func.__name__} | "
@@ -322,7 +326,7 @@ class MQTTService:
         else:
             ack_accepted = ack_status in accepted_statuses
 
-        logger.info(
+        logger.debug(
             "ACK protocol boolean-v2 | Controller: %s | Command: %s | Raw accepted: %r | Normalized accepted: %s",
             controller_id,
             command,
@@ -501,7 +505,7 @@ class MQTTService:
                     )
 
                     def cache_asset_ack():
-                        logger.info(
+                        logger.debug(
                             "ACK processing | Controller: %s | Asset: %s | Command: %s | "
                             "Received: %s | Delay ms: %.0f",
                             controller_id, asset_id, command, received_at,
@@ -759,68 +763,17 @@ class MQTTService:
                                     timeout=10,
                                 )
 
+                            summary = (
+                                f"{command} ACK | {controller_id} | {asset_id} | "
+                                f"{ack_status} | id={event_log.id}"
+                            )
+                            if reason and reason != ack_status:
+                                summary += f" | reason={reason}"
+                            summary = " ".join(summary.splitlines())
                             if ack_accepted:
-
-                                logger.info(
-                                    "%s ACK ACCEPTED | "
-                                    "Controller: %s | "
-                                    "Asset: %s | "
-                                    "Status: %s | "
-                                    "Controller Timestamp: %s | "
-                                    "Server Received At: %s",
-                                    command,
-                                    controller_id,
-                                    asset_id,
-                                    ack_status,
-                                    device_timestamp,
-                                    received_at,
-                                )
-
+                                print(summary, flush=True)
                             else:
-
-                                logger.warning(
-                                    "%s ACK NOT ACCEPTED | "
-                                    "Controller: %s | "
-                                    "Asset: %s | "
-                                    "Status: %s | "
-                                    "Reason: %s | "
-                                    "Server Received At: %s",
-                                    command,
-                                    controller_id,
-                                    asset_id,
-                                    ack_status,
-                                    reason,
-                                    received_at,
-                                )
-
-                            print(
-                                "\n====================================",
-                                flush=True,
-                            )
-
-                            print(
-                                f"{command} ACK RECEIVED",
-                                flush=True,
-                            )
-
-                            print(
-                                "====================================",
-                                flush=True,
-                            )
-
-                            print(
-                                json.dumps(
-                                    ack_data,
-                                    indent=4,
-                                    default=str,
-                                ),
-                                flush=True,
-                            )
-
-                            print(
-                                "====================================\n",
-                                flush=True,
-                            )
+                                logger.warning("%s", summary)
 
                         except Exception:
 
@@ -1678,13 +1631,13 @@ class MQTTService:
                 ex=CONTROLLER_HEARTBEAT_TIMEOUT_SECONDS,
             )
 
-            # Update database when transitioning ONLINE or recovering from FAULT.
+            target = "ONLINE" if controller_is_online(controller_id, heartbeat) else "OFFLINE"
             stage_updated = 0
-            if stage.controller_status != "ONLINE":
+            if stage.controller_status != target:
                 stage_updated = (
                     TreatmentStage.objects.filter(pk=stage.pk)
-                    .exclude(controller_status="ONLINE")
-                    .update(controller_status="ONLINE")
+                    .exclude(controller_status=target)
+                    .update(controller_status=target)
                 )
 
             if heartbeat == "ALIVE":
@@ -1702,7 +1655,8 @@ class MQTTService:
                     )
             elif stage_updated > 0:
                 logger.info(
-                    "CONTROLLER ONLINE (FAULT HEARTBEAT) | Stage: %s",
+                    "CONTROLLER %s (FAULT HEARTBEAT) | Stage: %s",
+                    target,
                     stage.name,
                 )
 
@@ -1822,6 +1776,8 @@ class MQTTService:
             state = str(asset.get("state") or "").strip().upper()
             output = str(
                 asset.get("pump")
+                or asset.get("Inlet_Pump")
+                or asset.get("Outlet_Pump")
                 or asset.get("motor")
                 or asset.get("compressor")
                 or asset.get("stepper")
@@ -2171,6 +2127,14 @@ class MQTTService:
                     raw_payload=raw_payload,
                     parsed_payload=data,
                 )
+
+                if (
+                    equipment and not batch and controller_id.casefold() == "controller006"
+                    and confirmed_off(data, device_id.casefold())
+                ):
+                    transaction.on_commit(
+                        lambda pk=mapping.pk: reconcile_after_status(pk), robust=True
+                    )
 
                 # =============================================
                 # PREPARE EQUIPMENT TRANSITIONS
@@ -4057,7 +4021,7 @@ class MQTTService:
                 received_at=received_at,
             )
 
-            logger.info(
+            logger.debug(
                 "CONTROLLER ACK RECEIVED | %s",
                 controller_id,
             )

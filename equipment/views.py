@@ -20,6 +20,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from mqtt import topics
+from mqtt.heartbeat import controller_is_online
 from mqtt.redis_bus import publish_mqtt_command
 
 from treatment_process.models import (
@@ -994,7 +995,12 @@ def _reconcile_from_fresh_off_telemetry(
     pending_on_key,
     pending_off_key,
 ):
-    """Automatically remove older RECONCILIATION_REQUIRED logs when OFF telemetry proves safe state."""
+    """Use controller-specific evidence before clearing a command guard."""
+    if controller_id.casefold() == "controller006":
+        from mqtt.reconciliation import reconcile_controller006
+
+        return reconcile_controller006(config.pk)
+
     from django.core.cache import cache
     from mqtt.service import UNRESOLVED_EVENT_REASONS, auto_remove_unresolved_records
     from treatment_process.models import (
@@ -1185,8 +1191,11 @@ def _read_controller_availability(controller_id):
         heartbeat = _read_controller_heartbeat(controller_id)
         if heartbeat is None:
             return "OFFLINE"
-        if str(heartbeat).strip().upper() in {"ALIVE", "FAULT"}:
+        heartbeat = str(heartbeat).strip().upper()
+        if controller_is_online(controller_id, heartbeat):
             return "ONLINE"
+        if heartbeat == "FAULT":
+            return "OFFLINE"
         return "UNKNOWN"
     except Exception:
         logger.exception(
@@ -8722,7 +8731,10 @@ class _FlocculationDosingMixin:
         stage = stages.first()
         if not stage:
             return Response({"detail": "Stage or assigned equipment unavailable."}, status=404)
-        if stage.controller_status != "ONLINE":
+        if (
+            stage.controller_status != "ONLINE"
+            or _read_controller_availability(self.controller_id) != "ONLINE"
+        ):
             return Response({"detail": "Controller is offline."}, status=409)
         if StageBatch.objects.filter(stage=stage, status="RUNNING").exists():
             return Response({"detail": "A treatment batch is running."}, status=409)

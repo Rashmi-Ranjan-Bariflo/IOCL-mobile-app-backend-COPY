@@ -9,6 +9,7 @@ from django.db.models import Q
 
 from treatment_process.models import TreatmentStage,StageEquipmentConfig
 from mqtt.redis_bus import redis_bus
+from mqtt.heartbeat import controller_is_online
 
 
 logger = logging.getLogger(__name__)
@@ -70,7 +71,7 @@ class Command(BaseCommand):
                     heartbeat_results,
                 ):
 
-                    if heartbeat_value in {"ALIVE", "FAULT"}:
+                    if controller_is_online(stage["controller_id"], heartbeat_value):
 
                         if stage["controller_status"] != "ONLINE":
                             online_ids.append(stage["id"])

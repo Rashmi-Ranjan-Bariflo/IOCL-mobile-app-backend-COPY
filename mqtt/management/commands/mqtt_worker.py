@@ -14,6 +14,21 @@ logger = logging.getLogger(__name__)
 REDIS_COMMAND_CHANNEL = "iocl:mqtt:commands"
 
 
+def log_asset_set(topic, payload):
+    try:
+        data = json.loads(payload)
+    except json.JSONDecodeError:
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    controller = topic.split("/")[-3]
+    summary = (
+        f"{data.get('command', '?')} SET | {controller} | "
+        f"{data.get('asset_id', '?')} | PUBLISHED"
+    )
+    print(" ".join(summary.splitlines()), flush=True)
+
+
 class Command(BaseCommand):
     help = "Start the MQTT service."
 
@@ -73,11 +88,13 @@ class Command(BaseCommand):
                                 "MQTT publish acknowledgement timed out."
                             )
 
-                        logger.info(
-                            "MQTT message published. Topic: %s, Payload: %s",
-                            topic,
-                            payload,
-                        )
+                        if topic.endswith("/asset/set"):
+                            log_asset_set(topic, payload)
+                        else:
+                            logger.info(
+                                "MQTT message published. Topic: %s, Payload: %s",
+                                topic, payload,
+                            )
 
                     except Exception:
                         logger.exception(
