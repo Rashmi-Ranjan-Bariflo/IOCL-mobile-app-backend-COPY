@@ -4,8 +4,8 @@ import json
 from equipment.models import EquipmentManualExecution
 
 from .client import MQTTClient
-from .heartbeat import controller_is_online
-from .reconciliation import TIMEOUTS, confirmed_off, reconcile_after_status
+from .heartbeat import DOSING_CONTROLLERS, controller_is_online
+from .reconciliation import RECOVERABLE_COMMANDS, confirmed_off, reconcile_after_status
 from .publisher import MQTTPublisher
 from .subscriber import MQTTSubscriber
 from django.utils import timezone
@@ -136,8 +136,9 @@ def auto_remove_unresolved_records(
         qs = qs.filter(received_at__lte=before_dt)
     if exclude_pk is not None:
         qs = qs.exclude(pk=exclude_pk)
-    # Controller006 command timeouts must retain their audit trail.
-    qs = qs.exclude(controller_id__iexact="Controller006", event__in=TIMEOUTS)
+    # Recoverable dosing commands must retain their audit trail.
+    for controller in DOSING_CONTROLLERS:
+        qs = qs.exclude(RECOVERABLE_COMMANDS, controller_id__iexact=controller)
     deleted_count, _ = qs.delete()
     return deleted_count
 
@@ -2129,7 +2130,7 @@ class MQTTService:
                 )
 
                 if (
-                    equipment and not batch and controller_id.casefold() == "controller006"
+                    equipment and not batch and controller_id.casefold() in DOSING_CONTROLLERS
                     and confirmed_off(data, device_id.casefold())
                 ):
                     transaction.on_commit(

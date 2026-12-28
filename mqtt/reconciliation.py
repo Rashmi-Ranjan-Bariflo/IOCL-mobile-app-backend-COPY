@@ -1,9 +1,10 @@
-"""Reconcile Controller006 manual timeouts without acknowledging the command."""
+"""Reconcile dosing manual timeouts and busy rejections without acknowledging the command."""
 
 from datetime import timedelta
 
 from django.core.cache import cache
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 from redis import RedisError
 
@@ -14,22 +15,33 @@ from treatment_process.models import (
     StageBatchEventLog,
     StageEquipmentConfig,
 )
+from .heartbeat import DOSING_CONTROLLERS
 from .redis_bus import redis_bus
 
 OUTPUTS = {
-    "controller006_inletpump": "Inlet_Pump",
-    "controller006_outletpump": "Outlet_Pump",
-    "controller006_compressor": "compressor",
-    "controller006_stepper": "stepper",
+    f"{controller}_{asset}": field
+    for controller in DOSING_CONTROLLERS
+    for asset, field in (
+        ("inletpump", "Inlet_Pump"),
+        ("outletpump", "Outlet_Pump"),
+        ("compressor", "compressor"),
+        ("stepper", "stepper"),
+    )
 }
-TIMEOUTS = ("ON_ACK_TIMEOUT", "OFF_ACK_TIMEOUT")
+RECOVERABLE_COMMANDS = Q(event__in=("ON_ACK_TIMEOUT", "OFF_ACK_TIMEOUT")) | Q(
+    event="ON_REJECTED",
+    parsed_payload__ack__accepted=False,
+    parsed_payload__ack__command="ON",
+    parsed_payload__ack__reason="PUMP_BUSY",
+    device_id__in=[asset for asset in OUTPUTS if asset.endswith("pump")],
+)
 
 
 def confirmed_off(data, asset):
     if not isinstance(data, dict) or asset not in OUTPUTS:
         return False
     return (
-        str(data.get("controller_id")).casefold() == "controller006"
+        str(data.get("controller_id")).casefold() == asset.partition("_")[0]
         and str(data.get("asset_id")).casefold() == asset
         and data.get("event") == "ASSET_STATUS"
         and data.get("state") == "IDLE"
@@ -62,7 +74,7 @@ def stable_off(samples, asset, now):
             for a, b in zip(samples, samples[1:])
         )
         and all(
-            row.topic == "aquapod/test/Controller006/status"
+            row.topic == f"aquapod/test/{asset.partition('_')[0].capitalize()}/status"
             and row.event == "ASSET_STATUS"
             and confirmed_off(row.parsed_payload, asset)
             for row in samples
@@ -71,9 +83,10 @@ def stable_off(samples, asset, now):
 
 
 def live_and_idle(asset, config_id, after):
-    key = f"mqtt_pending:controller006:{asset}"
+    controller = asset.partition("_")[0]
+    key = f"mqtt_pending:{controller}:{asset}"
     try:
-        report = cache.get(f"mqtt_reported_state:controller006:{asset}")
+        report = cache.get(f"mqtt_reported_state:{controller}:{asset}")
         return (
             isinstance(report, dict)
             and report.get("config_id") == config_id
@@ -82,7 +95,7 @@ def live_and_idle(asset, config_id, after):
             and confirmed_off(report.get("payload"), asset)
             and cache.get(key) is None
             and cache.get(key + ":OFF") is None
-            and redis_bus.client.get("iocl:controller:heartbeat:controller006")
+            and redis_bus.client.get(f"iocl:controller:heartbeat:{controller}")
             == "ALIVE"
         )
     except (RedisError, KeyError, TypeError):
@@ -90,7 +103,7 @@ def live_and_idle(asset, config_id, after):
 
 
 @transaction.atomic
-def reconcile_controller006(config_id):
+def reconcile_dosing(config_id):
     events = StageBatchEventLog.objects
     config = (
         StageEquipmentConfig.objects.select_for_update(of=("self",))
@@ -100,7 +113,6 @@ def reconcile_controller006(config_id):
             is_active=True,
             status="ACTIVE",
             current_state="OFF",
-            stage__controller_id__iexact="Controller006",
             stage__controller_status="ONLINE",
             stage__is_active=True,
             equipment__is_active=True,
@@ -111,16 +123,16 @@ def reconcile_controller006(config_id):
         return False
     stage, equipment = config.stage, config.equipment
     asset = equipment.code.casefold()
-    if asset not in OUTPUTS:
+    if asset not in OUTPUTS or stage.controller_id.casefold() != asset.partition("_")[0]:
         return False
     logs = events.filter(stage=stage, equipment=equipment)
     records = list(
         logs.select_for_update()
         .filter(
+            RECOVERABLE_COMMANDS,
             message_type="ACK",
             reason="RECONCILIATION_REQUIRED",
-            event__in=TIMEOUTS,
-            controller_id__iexact="Controller006",
+            controller_id__iexact=stage.controller_id,
             device_id__iexact=asset,
             parsed_payload__config_id=config_id,
         )
@@ -168,9 +180,8 @@ def reconcile_controller006(config_id):
 def reconcile_after_status(config_id):
     # Avoid locking equipment on every routine status message.
     if StageBatchEventLog.objects.filter(
+        RECOVERABLE_COMMANDS,
         parsed_payload__config_id=config_id,
-        controller_id__iexact="Controller006",
         reason="RECONCILIATION_REQUIRED",
-        event__in=TIMEOUTS,
     ).exists():
-        reconcile_controller006(config_id)
+        reconcile_dosing(config_id)

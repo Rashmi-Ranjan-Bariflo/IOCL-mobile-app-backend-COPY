@@ -1,5 +1,6 @@
 import logging
 
+from .heartbeat import DOSING_CONTROLLERS
 from .redis_bus import redis_bus
 from .topics import ASSET_CONTROL
 
@@ -13,9 +14,11 @@ class MQTTPublisher:
     def publish(self, topic, payload, qos=1, retain=False):
         try:
             # A fault can arrive after the API enqueues a manual command.
-            if topic.casefold() == ASSET_CONTROL.format("controller006").casefold():
-                if redis_bus.client.get("iocl:controller:heartbeat:controller006") != "ALIVE":
-                    raise ConnectionError("Controller006 requires an ALIVE heartbeat.")
+            for controller in DOSING_CONTROLLERS:
+                if topic.casefold() == ASSET_CONTROL.format(controller):
+                    key = f"iocl:controller:heartbeat:{controller}"
+                    if redis_bus.client.get(key) != "ALIVE":
+                        raise ConnectionError(f"{controller} requires an ALIVE heartbeat.")
             return self.client.publish(
                 topic=topic,
                 payload=payload,

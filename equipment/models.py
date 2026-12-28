@@ -38,12 +38,6 @@ class Equipment(models.Model):
     ]
 
     user = models.ForeignKey("users.User",on_delete=models.CASCADE,related_name="equipment",)
-    # treatment_process = models.ForeignKey(
-    #     "treatment_process.TreatmentStage",
-    #     on_delete=models.CASCADE,
-    #     related_name="equipment",
-    # )
-    
     name = models.CharField(max_length=150,)
     code = models.CharField(max_length=100,unique=True,)
     equipment_type = models.ForeignKey(EquipmentType,on_delete=models.PROTECT,related_name="equipment",)

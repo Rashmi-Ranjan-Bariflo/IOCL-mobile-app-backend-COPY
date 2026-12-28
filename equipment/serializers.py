@@ -1,4 +1,3 @@
-
 from rest_framework import serializers
 
 from .models import (
@@ -34,9 +33,7 @@ class EquipmentTypeSerializer(serializers.ModelSerializer):
         value = value.strip()
 
         if not value:
-            raise serializers.ValidationError(
-                "Equipment type name is required."
-            )
+            raise serializers.ValidationError("Equipment type name is required.")
 
         return value
 
@@ -46,9 +43,7 @@ class EquipmentTypeSerializer(serializers.ModelSerializer):
 # ==========================================================
 class EquipmentSerializer(serializers.ModelSerializer):
 
-    equipment_type = EquipmentTypeSerializer(
-        read_only=True
-    )
+    equipment_type = EquipmentTypeSerializer(read_only=True)
 
     equipment_type_id = serializers.PrimaryKeyRelatedField(
         queryset=EquipmentType.objects.all(),
@@ -93,9 +88,7 @@ class EquipmentSerializer(serializers.ModelSerializer):
         value = value.strip()
 
         if not value:
-            raise serializers.ValidationError(
-                "Equipment name is required."
-            )
+            raise serializers.ValidationError("Equipment name is required.")
 
         return value
 
@@ -107,23 +100,15 @@ class EquipmentSerializer(serializers.ModelSerializer):
         value = value.strip()
 
         if not value:
-            raise serializers.ValidationError(
-                "Equipment code is required."
-            )
+            raise serializers.ValidationError("Equipment code is required.")
 
-        queryset = Equipment.objects.filter(
-            code__iexact=value
-        )
+        queryset = Equipment.objects.filter(code__iexact=value)
 
         if self.instance:
-            queryset = queryset.exclude(
-                pk=self.instance.pk
-            )
+            queryset = queryset.exclude(pk=self.instance.pk)
 
         if queryset.exists():
-            raise serializers.ValidationError(
-                "Equipment code already exists."
-            )
+            raise serializers.ValidationError("Equipment code already exists.")
 
         return value
 
@@ -158,14 +143,10 @@ class EquipmentOnOffSerializer(serializers.Serializer):
         if value is None:
             return value
 
-        stage = TreatmentStage.objects.filter(
-            id=value
-        ).first()
+        stage = TreatmentStage.objects.filter(id=value).first()
 
         if stage is None:
-            raise serializers.ValidationError(
-                "Treatment stage does not exist."
-            )
+            raise serializers.ValidationError("Treatment stage does not exist.")
 
         return value
 
@@ -173,9 +154,7 @@ class EquipmentOnOffSerializer(serializers.Serializer):
 # ==========================================================
 #            EQUIPMENT MANUAL EXECUTION SERIALIZER
 # ==========================================================
-class EquipmentManualExecutionSerializer(
-    serializers.ModelSerializer
-):
+class EquipmentManualExecutionSerializer(serializers.ModelSerializer):
 
     equipment_name = serializers.CharField(
         source="equipment.name",
@@ -237,6 +216,8 @@ class EquipmentManualExecutionSerializer(
             or getattr(user, "email", None)
             or str(user.pk)
         )
+
+
 # ==========================================================
 #                    MOTOR ON SERIALIZER
 # ==========================================================
@@ -249,13 +230,13 @@ class MotorOnSerializer(serializers.Serializer):
 
 
 class StepperMotorOnSerializer(EquipmentOnOffSerializer):
-    """Validate stage_id and optional step delay_us (microseconds) for stepper ON."""
 
     delay_us = serializers.IntegerField(
         required=False,
         default=938,
         min_value=1,
     )
+
 
 class EquipmentStageIdSerializer(serializers.Serializer):
     stage_id = serializers.IntegerField(min_value=1, max_value=2**63 - 1)

@@ -123,3 +123,41 @@ class Controller006HeartbeatTests(SimpleTestCase):
         redis.get.return_value = "ALIVE"
         publisher.publish(topic, "{}")
         client.publish.assert_called_once()
+
+
+class CoagulationDosingTests(SimpleTestCase):
+    @patch("equipment.views._read_controller_heartbeat", return_value="FAULT")
+    @patch("equipment.views.TreatmentStage.objects")
+    def test_controller007_routes_and_payloads(self, stages, heartbeat):
+        from django.urls import resolve
+
+        stages.filter.return_value.first.return_value = SimpleNamespace(controller_status="ONLINE")
+        for asset in ("inletpump", "outletpump", "compressor", "stepper"):
+            for action in ("enable", "on", "off", "disable"):
+                path = f"/equipment/coagulation-dosing/{asset}/123/{action}/"
+                with self.subTest(path=path):
+                    endpoint = resolve(path).func
+                    view = endpoint.view_class(**endpoint.view_initkwargs)
+                    payload = {"asset_id": f"controller007_{asset}", "command": action.upper()}
+                    if asset == "stepper" and action == "on":
+                        payload["delay_us"] = 1000
+                    if action == "on":
+                        self.assertEqual(view._build_on_payload(payload["asset_id"], {}), payload)
+                    request = SimpleNamespace(data={"stage_id": 3, **payload},
+                                              user=SimpleNamespace(is_staff=True))
+                    self.assertEqual(view.post(request, 123).status_code, 409)
+                    heartbeat.assert_called_with("Controller007")
+                    request.data["asset_id"] = f"controller006_{asset}"
+                    self.assertEqual(view.post(request, 123).status_code, 400)
+
+    @patch("equipment.views.publish_mqtt_command", return_value=1)
+    def test_disable_topic(self, publish):
+        import json
+        from django.urls import resolve
+
+        endpoint = resolve("/equipment/coagulation-dosing/stepper/119/disable/").func
+        view = endpoint.view_class(**endpoint.view_initkwargs)
+        payload = {"asset_id": "controller007_stepper", "command": "DISABLE"}
+        self.assertEqual(view._submit_disable(payload).status_code, 202)
+        publish.assert_called_once_with(topic="aquapod/test/Controller007/asset/set",
+                                        payload=json.dumps(payload), qos=1)
