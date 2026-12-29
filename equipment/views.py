@@ -765,6 +765,36 @@ def _unresolved_asset_commands(stage, equipment):
     )
 
 
+def _pump_reconciliation_error(unresolved, controller_id, asset_id, config_id, conflict):
+    detail = "Previous asset command outcome is unresolved. Physical state reconciliation is required before ON."
+    data = {
+        "controller_id": controller_id,
+        "asset_id": asset_id,
+        "config_id": config_id,
+        "error_code": "PHYSICAL_RECONCILIATION_REQUIRED",
+        "reconciliation_required": True,
+        "physical_state_confirmed": False,
+        "on_command_sent": False,
+    }
+    if conflict:
+        data["conflicting_feedback"] = conflict
+    fault = unresolved.filter(
+        event="OFF_REJECTED", parsed_payload__ack__reason="CONTACTOR_FAULT"
+    ).order_by("-received_at").first()
+    if fault:
+        detail = (
+            "The controller rejected OFF due to a contactor fault. "
+            "Maintenance verification is required before ON."
+        )
+        data.update(
+            previous_command="OFF",
+            rejection_reason="CONTACTOR_FAULT",
+            rejected_at=fault.received_at.isoformat(),
+        )
+    return Response({"success": False, "detail": detail, "data": data},
+                    status=status.HTTP_409_CONFLICT)
+
+
 def _telemetry_reports_active_or_fault(reported):
     """Return True when cached live telemetry shows an active, running, or faulted asset."""
     if not isinstance(reported, dict):
@@ -3992,23 +4022,10 @@ class _BasePumpStyleOnView(APIView):
                     pending_off_key,
                 )
 
-            if conflict or _unresolved_asset_commands(stage, equipment).exists():
-                return Response(
-                    {
-                        "success": False,
-                        "detail": "Previous asset command outcome is unresolved. Physical state reconciliation is required before ON.",
-                        "data": {
-                            "controller_id": controller_id,
-                            "asset_id": asset_id,
-                            "config_id": config.id,
-                            **({"conflicting_feedback": conflict} if conflict else {}),
-                            "error_code": "PHYSICAL_RECONCILIATION_REQUIRED",
-                            "reconciliation_required": True,
-                            "physical_state_confirmed": False,
-                            "on_command_sent": False,
-                        },
-                    },
-                    status=status.HTTP_409_CONFLICT,
+            unresolved = _unresolved_asset_commands(stage, equipment)
+            if conflict or unresolved.exists():
+                return _pump_reconciliation_error(
+                    unresolved, controller_id, asset_id, config.id, conflict
                 )
 
             if self.asset_lower == "compressor":
@@ -8855,8 +8872,28 @@ class _FlocculationDosingMixin:
                 return Response(
                     {"detail": "Equipment configuration is inactive."}, status=409
                 )
+            if command == "DISABLE" and config.enabled is False:
+                return Response({"detail": "Equipment is already disabled."}, status=409)
             if command == "ON" and config.enabled is False:
                 return Response({"detail": "Enable the equipment first."}, status=409)
+
+        if command == "ON" and asset in ("inletpump", "outletpump"):
+            report = _get_fresh_reported_state(self.controller_id, payload["asset_id"], 15)
+            if report and _telemetry_reports_active_or_fault(report):
+                return Response(
+                    {
+                        "success": False,
+                        "detail": "Pump feedback indicates activity or a fault. ON was not sent.",
+                        "data": {
+                            "asset_id": payload["asset_id"],
+                            "error_code": "PUMP_ACTIVE_OR_FAULT",
+                            "reported_state": report.get("reported_state"),
+                            "contactor": report.get("contactor"),
+                            "on_command_sent": False,
+                        },
+                    },
+                    status=status.HTTP_409_CONFLICT,
+                )
 
         if command == "DISABLE":
             return self._submit_disable(payload)

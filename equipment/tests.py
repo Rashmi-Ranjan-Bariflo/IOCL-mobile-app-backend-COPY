@@ -161,3 +161,73 @@ class CoagulationDosingTests(SimpleTestCase):
         self.assertEqual(view._submit_disable(payload).status_code, 202)
         publish.assert_called_once_with(topic="aquapod/test/Controller007/asset/set",
                                         payload=json.dumps(payload), qos=1)
+
+    @patch("equipment.views.publish_mqtt_command", return_value=1)
+    @patch("equipment.views._read_controller_availability", return_value="ONLINE")
+    @patch("equipment.views.StageEquipmentConfig.objects")
+    @patch("equipment.views.StageBatch.objects")
+    @patch("equipment.views.TreatmentStage.objects")
+    def test_disable_only_publishes_until_confirmed_disabled(
+        self, stages, batches, configs, availability, publish
+    ):
+        from django.urls import resolve
+
+        stages.filter.return_value.first.return_value.controller_status = "ONLINE"
+        batches.filter.return_value.exists.return_value = False
+        config = configs.filter.return_value.first.return_value
+        config.is_active = True
+        config.status = "ACTIVE"
+        request = SimpleNamespace(data={"stage_id": 3}, user=SimpleNamespace(is_staff=True))
+        for process in ("flocculation", "coagulation"):
+            with self.subTest(process=process):
+                endpoint = resolve(f"/equipment/{process}-dosing/stepper/119/disable/").func
+                view = endpoint.view_class(**endpoint.view_initkwargs)
+                config.enabled = True
+                self.assertEqual(view.post(request, 119).status_code, 202)
+                publish.reset_mock()
+                config.enabled = False
+                response = view.post(request, 119)
+                self.assertEqual(response.status_code, 409)
+                self.assertEqual(response.data["detail"], "Equipment is already disabled.")
+                publish.assert_not_called()
+
+
+class PumpReconciliationResponseTests(SimpleTestCase):
+    def test_contactor_fault_keeps_on_blocked(self):
+        from .views import _pump_reconciliation_error
+
+        unresolved = Mock()
+        unresolved.filter.return_value.order_by.return_value.first.return_value = (
+            SimpleNamespace(received_at=timezone.now())
+        )
+        response = _pump_reconciliation_error(
+            unresolved, "Controller007", "controller007_inletpump", 254, None
+        )
+        self.assertEqual(response.status_code, 409)
+        data = response.data["data"]
+        self.assertEqual(data["rejection_reason"], "CONTACTOR_FAULT")
+        self.assertFalse(data["on_command_sent"])
+        self.assertTrue(data["reconciliation_required"])
+
+    @patch("equipment.views.publish_mqtt_command")
+    @patch("equipment.views._get_fresh_reported_state")
+    @patch("equipment.views._read_controller_availability", return_value="ONLINE")
+    @patch("equipment.views.StageEquipmentConfig.objects")
+    @patch("equipment.views.StageBatch.objects")
+    @patch("equipment.views.TreatmentStage.objects")
+    def test_running_feedback_blocks_duplicate_on(self, stages, batches, configs,
+                                                  availability, report, publish):
+        from django.urls import resolve
+
+        stages.filter.return_value.first.return_value.controller_status = "ONLINE"
+        batches.filter.return_value.exists.return_value = False
+        configs.filter.return_value.first.return_value = SimpleNamespace(
+            is_active=True, status="ACTIVE", enabled=True, current_state="OFF"
+        )
+        report.return_value = {"reported_state": "RUNNING", "contactor": "ON"}
+        request = SimpleNamespace(data={"stage_id": 3}, user=SimpleNamespace(is_staff=True))
+        endpoint = resolve("/equipment/coagulation-dosing/inletpump/116/on/").func
+        response = endpoint.view_class(**endpoint.view_initkwargs).post(request, 116)
+        self.assertEqual(response.status_code, 409)
+        self.assertFalse(response.data["data"]["on_command_sent"])
+        publish.assert_not_called()

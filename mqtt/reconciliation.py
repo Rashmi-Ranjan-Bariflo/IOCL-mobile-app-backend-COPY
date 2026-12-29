@@ -1,4 +1,4 @@
-"""Reconcile dosing manual timeouts and busy rejections without acknowledging the command."""
+"""Reconcile dosing manual timeouts and eligible pump rejections without acknowledging the command."""
 
 from datetime import timedelta
 
@@ -28,12 +28,19 @@ OUTPUTS = {
         ("stepper", "stepper"),
     )
 }
+PUMP_IDS = [asset for asset in OUTPUTS if asset.endswith("pump")]
 RECOVERABLE_COMMANDS = Q(event__in=("ON_ACK_TIMEOUT", "OFF_ACK_TIMEOUT")) | Q(
     event="ON_REJECTED",
     parsed_payload__ack__accepted=False,
     parsed_payload__ack__command="ON",
-    parsed_payload__ack__reason="PUMP_BUSY",
-    device_id__in=[asset for asset in OUTPUTS if asset.endswith("pump")],
+    parsed_payload__ack__reason__in=("PUMP_BUSY", "ASSET_DISABLED"),
+    device_id__in=PUMP_IDS,
+) | Q(
+    event="OFF_REJECTED",
+    parsed_payload__ack__accepted=False,
+    parsed_payload__ack__command="OFF",
+    parsed_payload__ack__reason="ASSET_DISABLED",
+    device_id__in=PUMP_IDS,
 )
 
 
@@ -80,6 +87,21 @@ def stable_off(samples, asset, now):
             for row in samples
         )
     )
+
+
+def enablement_confirmed(records, samples, enabled):
+    for record in records:
+        ack = record.parsed_payload.get("ack")
+        if not isinstance(ack, dict) or ack.get("reason") != "ASSET_DISABLED":
+            continue
+        # A rejected stop can be reconciled while disabled. A start needs re-enabling.
+        if record.event == "ON_REJECTED" and enabled is not True:
+            return False
+        if not isinstance(enabled, bool) or any(
+            row.parsed_payload.get("enabled") is not enabled for row in samples
+        ):
+            return False
+    return True
 
 
 def live_and_idle(asset, config_id, after):
@@ -149,6 +171,8 @@ def reconcile_dosing(config_id):
         ).order_by("received_at", "pk")
     )
     if not stable_off(samples, asset, now):
+        return False
+    if not enablement_confirmed(records, samples, config.enabled):
         return False
     if (
         EquipmentManualExecution.objects.filter(

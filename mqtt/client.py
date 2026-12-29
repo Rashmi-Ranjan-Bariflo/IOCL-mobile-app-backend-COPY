@@ -122,11 +122,19 @@ class MQTTClient:
 
         try:
 
-            formatted_payload = self._format_payload(
-                payload
-            )
-
             topic_type = topic.rsplit("/", 1)[-1].upper()
+            formatted_payload = self._format_payload(payload)
+            if direction == "MESSAGE RECEIVED":
+                output = f"Received: {topic}\nPayload: {formatted_payload}"
+                color = {"HEARTBEAT": 96, "ACK": 93}.get(topic_type)
+                if (
+                    color and sys.stdout.isatty()
+                    and not os.getenv("NO_COLOR") and os.getenv("TERM") != "dumb"
+                ):
+                    output = f"\033[{color}m{output}\033[0m"
+                with self._print_lock:
+                    print(output, end="\n\n", flush=True)
+                return
 
             server_time = timezone.localtime(
                 timestamp

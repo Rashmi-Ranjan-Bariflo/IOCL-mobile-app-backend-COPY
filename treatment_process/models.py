@@ -17,7 +17,8 @@ class TreatmentStage(models.Model):
         ("FILTER_SCREENING", "Filter / Screening"),
         ("AERATION", "Aeration"),
         ("MIXING", "Mixing"),
-        ("DESLUDGING", "Desludging")
+        ("DESLUDGING", "Desludging"),
+        ("SENSING", "Sensing"),
     ]
 
     CONTROLLER_STATUS_CHOICES = [
@@ -26,11 +27,15 @@ class TreatmentStage(models.Model):
     ]
 
     name = models.CharField(max_length=100, unique=True)
-    user = models.ForeignKey("users.User", on_delete=models.CASCADE, related_name="treatment_stages")
+    user = models.ForeignKey(
+        "users.User", on_delete=models.CASCADE, related_name="treatment_stages"
+    )
     stage_type = models.CharField(max_length=40, choices=STAGE_CHOICES)
     description = models.TextField(blank=True, null=True)
     sequence = models.PositiveIntegerField()
-    equipments = models.ManyToManyField(Equipment, related_name="treatment_stages", blank=True)
+    equipments = models.ManyToManyField(
+        Equipment, related_name="treatment_stages", blank=True
+    )
     is_active = models.BooleanField(default=True)
     controller_id = models.CharField(
         max_length=100,
@@ -75,11 +80,17 @@ class TreatmentStage(models.Model):
 # ==========================================================
 class SubTreatmentStage(models.Model):
 
-    stage = models.ForeignKey(TreatmentStage, on_delete=models.PROTECT, related_name="processes")
+    stage = models.ForeignKey(
+        TreatmentStage, on_delete=models.PROTECT, related_name="processes"
+    )
     name = models.CharField(max_length=150)
     description = models.TextField(blank=True, null=True)
     sequence = models.PositiveIntegerField()
-    equipments = models.ManyToManyField(Equipment,related_name="treatment_processes",blank=True,)
+    equipments = models.ManyToManyField(
+        Equipment,
+        related_name="treatment_processes",
+        blank=True,
+    )
     is_active = models.BooleanField(default=True)
 
     created_at = models.DateTimeField(auto_now_add=True)
@@ -122,7 +133,9 @@ class TreatmentBatch(models.Model):
 
     batch_number = models.CharField(max_length=50, unique=True)
     input_volume_liters = models.DecimalField(max_digits=10, decimal_places=2)
-    output_volume_liters = models.DecimalField(max_digits=10, decimal_places=2, blank=True, null=True)
+    output_volume_liters = models.DecimalField(
+        max_digits=10, decimal_places=2, blank=True, null=True
+    )
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default="PENDING")
     started_at = models.DateTimeField(blank=True, null=True)
     completed_at = models.DateTimeField(blank=True, null=True)
@@ -184,8 +197,12 @@ class StageExecutionLog(models.Model):
         ("STOPPED", "Stopped"),
     ]
 
-    batch = models.ForeignKey(TreatmentBatch, on_delete=models.CASCADE, related_name="stage_execution_logs")
-    stage = models.ForeignKey(TreatmentStage, on_delete=models.PROTECT, related_name="execution_logs")
+    batch = models.ForeignKey(
+        TreatmentBatch, on_delete=models.CASCADE, related_name="stage_execution_logs"
+    )
+    stage = models.ForeignKey(
+        TreatmentStage, on_delete=models.PROTECT, related_name="execution_logs"
+    )
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default="PENDING")
     started_at = models.DateTimeField(blank=True, null=True)
     completed_at = models.DateTimeField(blank=True, null=True)
@@ -307,7 +324,9 @@ class DosingRecord(models.Model):
         ("FLOCCULANT", "Flocculant Solution"),
     ]
 
-    batch = models.ForeignKey(TreatmentBatch, on_delete=models.CASCADE, related_name="dosing_records")
+    batch = models.ForeignKey(
+        TreatmentBatch, on_delete=models.CASCADE, related_name="dosing_records"
+    )
     solution_type = models.CharField(max_length=20, choices=SOLUTION_CHOICES)
     quantity_ml = models.DecimalField(max_digits=10, decimal_places=2)
     dosing_time = models.DateTimeField(default=timezone.now)
@@ -337,8 +356,12 @@ class ProcessExecutionLog(models.Model):
         ("STOPPED", "Stopped"),
     ]
 
-    batch = models.ForeignKey(TreatmentBatch, on_delete=models.CASCADE, related_name="process_execution_logs")
-    process = models.ForeignKey(SubTreatmentStage, on_delete=models.PROTECT, related_name="execution_logs")
+    batch = models.ForeignKey(
+        TreatmentBatch, on_delete=models.CASCADE, related_name="process_execution_logs"
+    )
+    process = models.ForeignKey(
+        SubTreatmentStage, on_delete=models.PROTECT, related_name="execution_logs"
+    )
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default="PENDING")
 
     started_at = models.DateTimeField(blank=True, null=True)
@@ -459,11 +482,13 @@ class StageBatch(models.Model):
         ("COMPLETED", "Completed"),
         ("FAILED", "Failed"),
         ("STOPPED", "Stopped"),
-        ("REJECTED", "Rejected")
+        ("REJECTED", "Rejected"),
     ]
 
     batch_number = models.CharField(max_length=50, unique=True)
-    stage = models.ForeignKey(TreatmentStage, on_delete=models.PROTECT, related_name="stage_batches")
+    stage = models.ForeignKey(
+        TreatmentStage, on_delete=models.PROTECT, related_name="stage_batches"
+    )
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default="PENDING")
 
     started_at = models.DateTimeField(blank=True, null=True)
@@ -561,17 +586,44 @@ class StageBatchProcessExecution(models.Model):
         ("STOPPED", "Stopped"),
     ]
 
-    stage_batch = models.ForeignKey(StageBatch,on_delete=models.CASCADE, related_name="process_executions",)
-    process = models.ForeignKey(SubTreatmentStage, on_delete=models.PROTECT, related_name="stage_batch_executions",)
-    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default="PENDING",)
+    stage_batch = models.ForeignKey(
+        StageBatch,
+        on_delete=models.CASCADE,
+        related_name="process_executions",
+    )
+    process = models.ForeignKey(
+        SubTreatmentStage,
+        on_delete=models.PROTECT,
+        related_name="stage_batch_executions",
+    )
+    status = models.CharField(
+        max_length=20,
+        choices=STATUS_CHOICES,
+        default="PENDING",
+    )
 
-    started_at = models.DateTimeField(blank=True, null=True,)
-    completed_at = models.DateTimeField(blank=True,null=True,)
-    actual_duration_seconds = models.PositiveIntegerField(default=0,)
+    started_at = models.DateTimeField(
+        blank=True,
+        null=True,
+    )
+    completed_at = models.DateTimeField(
+        blank=True,
+        null=True,
+    )
+    actual_duration_seconds = models.PositiveIntegerField(
+        default=0,
+    )
 
-    remarks = models.TextField(blank=True,null=True,)
-    created_at = models.DateTimeField(auto_now_add=True,)
-    updated_at = models.DateTimeField(auto_now=True,)
+    remarks = models.TextField(
+        blank=True,
+        null=True,
+    )
+    created_at = models.DateTimeField(
+        auto_now_add=True,
+    )
+    updated_at = models.DateTimeField(
+        auto_now=True,
+    )
 
     class Meta:
         db_table = "stage_batch_process_executions"
@@ -685,8 +737,6 @@ class StageBatchProcessExecution(models.Model):
         return f"{self.stage_batch.batch_number} - " f"{self.process.name}"
 
 
-
-
 class StageBatchEventLog(models.Model):
 
     MESSAGE_TYPE_CHOICES = [
@@ -797,12 +847,7 @@ class StageBatchEventLog(models.Model):
         ]
 
     def __str__(self):
-        return (
-            f"{self.controller_id} - "
-            f"{self.event or self.message_type}"
-        )
-
-
+        return f"{self.controller_id} - " f"{self.event or self.message_type}"
 
 
 class StageBatchEquipmentExecution(models.Model):
@@ -883,8 +928,6 @@ class StageBatchEquipmentExecution(models.Model):
             f"{self.equipment.name} - "
             f"{self.operation_name}"
         )
-
-
 
 
 from django.db import models
@@ -1060,7 +1103,6 @@ class StageBatchProcessEquipmentExecution(models.Model):
 
     def __str__(self):
         return f"{self.stage_batch_process_execution} - " f"{self.equipment.name}"
-
 
 
 class StageEquipmentConfig(models.Model):

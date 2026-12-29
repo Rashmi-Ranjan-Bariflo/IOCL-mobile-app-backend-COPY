@@ -772,7 +772,7 @@ class MQTTService:
                                 summary += f" | reason={reason}"
                             summary = " ".join(summary.splitlines())
                             if ack_accepted:
-                                print(summary, flush=True)
+                                logger.debug("%s", summary)
                             else:
                                 logger.warning("%s", summary)
 
@@ -3959,7 +3959,7 @@ class MQTTService:
         suppress_status_output = is_print_suppressed_topic(topic)
 
         if not suppress_status_output:
-            logger.info(
+            logger.debug(
                 "MQTT MESSAGE RECEIVED | Controller: %s | Type: %s | Payload: %s",
                 controller_id,
                 message_type,
