@@ -15,7 +15,7 @@ from django.utils import timezone
 
 from redis.exceptions import RedisError
 from rest_framework import status
-from rest_framework.permissions import AllowAny, IsAuthenticated
+from rest_framework.permissions import AllowAny, IsAdminUser, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
@@ -765,7 +765,47 @@ def _unresolved_asset_commands(stage, equipment):
     )
 
 
-def _pump_reconciliation_error(unresolved, controller_id, asset_id, config_id, conflict):
+class VerifyPumpFaultView(APIView):
+    permission_classes = [IsAuthenticated, IsAdminUser]
+
+    def post(self, request, config_id, event_id):
+        from mqtt.reconciliation import reconcile_verified_fault
+
+        if (
+            not isinstance(request.data, dict)
+            or request.data.get("maintenance_verified") is not True
+        ):
+            return Response(
+                {
+                    "success": False,
+                    "detail": "Confirm the pump is physically stopped, contactor OFF and fault repaired.",
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if not reconcile_verified_fault(config_id, event_id, request.user):
+            return Response(
+                {
+                    "success": False,
+                    "detail": "No matching open pump fault or safe OFF conditions could not be verified.",
+                },
+                status=status.HTTP_409_CONFLICT,
+            )
+        return Response(
+            {
+                "success": True,
+                "data": {
+                    "config_id": config_id,
+                    "fault_event_id": event_id,
+                    "resolution": "RECONCILED_OFF",
+                    "on_command_sent": False,
+                },
+            }
+        )
+
+
+def _pump_reconciliation_error(
+    unresolved, controller_id, asset_id, config_id, conflict
+):
     detail = "Previous asset command outcome is unresolved. Physical state reconciliation is required before ON."
     data = {
         "controller_id": controller_id,
@@ -778,21 +818,28 @@ def _pump_reconciliation_error(unresolved, controller_id, asset_id, config_id, c
     }
     if conflict:
         data["conflicting_feedback"] = conflict
-    fault = unresolved.filter(
-        event="OFF_REJECTED", parsed_payload__ack__reason="CONTACTOR_FAULT"
-    ).order_by("-received_at").first()
+    fault = (
+        unresolved.filter(
+            event="OFF_REJECTED", parsed_payload__ack__reason="CONTACTOR_FAULT"
+        )
+        .order_by("-received_at")
+        .first()
+    )
     if fault:
         detail = (
             "The controller rejected OFF due to a contactor fault. "
             "Maintenance verification is required before ON."
         )
         data.update(
+            fault_event_id=fault.pk,
             previous_command="OFF",
             rejection_reason="CONTACTOR_FAULT",
             rejected_at=fault.received_at.isoformat(),
         )
-    return Response({"success": False, "detail": detail, "data": data},
-                    status=status.HTTP_409_CONFLICT)
+    return Response(
+        {"success": False, "detail": detail, "data": data},
+        status=status.HTTP_409_CONFLICT,
+    )
 
 
 def _telemetry_reports_active_or_fault(reported):
@@ -8873,12 +8920,16 @@ class _FlocculationDosingMixin:
                     {"detail": "Equipment configuration is inactive."}, status=409
                 )
             if command == "DISABLE" and config.enabled is False:
-                return Response({"detail": "Equipment is already disabled."}, status=409)
+                return Response(
+                    {"detail": "Equipment is already disabled."}, status=409
+                )
             if command == "ON" and config.enabled is False:
                 return Response({"detail": "Enable the equipment first."}, status=409)
 
         if command == "ON" and asset in ("inletpump", "outletpump"):
-            report = _get_fresh_reported_state(self.controller_id, payload["asset_id"], 15)
+            report = _get_fresh_reported_state(
+                self.controller_id, payload["asset_id"], 15
+            )
             if report and _telemetry_reports_active_or_fault(report):
                 return Response(
                     {

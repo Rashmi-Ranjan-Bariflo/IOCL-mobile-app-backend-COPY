@@ -5,7 +5,9 @@ from equipment.models import EquipmentManualExecution
 
 from .client import MQTTClient
 from .heartbeat import DOSING_CONTROLLERS, controller_is_online
-from .reconciliation import RECOVERABLE_COMMANDS, confirmed_off, reconcile_after_status
+from .reconciliation import (
+    PUMP_CONTACTOR_FAULT, RECOVERABLE_COMMANDS, confirmed_off, reconcile_after_status,
+)
 from .publisher import MQTTPublisher
 from .subscriber import MQTTSubscriber
 from django.utils import timezone
@@ -138,7 +140,7 @@ def auto_remove_unresolved_records(
         qs = qs.exclude(pk=exclude_pk)
     # Recoverable dosing commands must retain their audit trail.
     for controller in DOSING_CONTROLLERS:
-        qs = qs.exclude(RECOVERABLE_COMMANDS, controller_id__iexact=controller)
+        qs = qs.exclude(RECOVERABLE_COMMANDS | PUMP_CONTACTOR_FAULT, controller_id__iexact=controller)
     deleted_count, _ = qs.delete()
     return deleted_count
 

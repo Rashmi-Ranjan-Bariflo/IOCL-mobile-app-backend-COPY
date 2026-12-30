@@ -198,13 +198,14 @@ class PumpReconciliationResponseTests(SimpleTestCase):
 
         unresolved = Mock()
         unresolved.filter.return_value.order_by.return_value.first.return_value = (
-            SimpleNamespace(received_at=timezone.now())
+            SimpleNamespace(pk=123, received_at=timezone.now())
         )
         response = _pump_reconciliation_error(
             unresolved, "Controller007", "controller007_inletpump", 254, None
         )
         self.assertEqual(response.status_code, 409)
         data = response.data["data"]
+        self.assertEqual(data["fault_event_id"], 123)
         self.assertEqual(data["rejection_reason"], "CONTACTOR_FAULT")
         self.assertFalse(data["on_command_sent"])
         self.assertTrue(data["reconciliation_required"])

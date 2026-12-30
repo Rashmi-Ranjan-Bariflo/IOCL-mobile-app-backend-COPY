@@ -257,3 +257,49 @@ class ReconciliationTests(TestCase):
         }
         self.timeout.save(update_fields=["event", "parsed_payload"])
         self.assertFalse(reconcile_dosing(self.config.pk))
+
+    def test_contactor_fault_requires_staff_confirmation_and_safe_feedback(self):
+        from rest_framework.test import APIClient
+        from django.urls import reverse
+
+        ack = {"accepted": False, "command": "OFF", "reason": "CONTACTOR_FAULT"}
+        self.timeout.event = "OFF_REJECTED"
+        self.timeout.parsed_payload["ack"] = ack
+        self.timeout.save(update_fields=["event", "parsed_payload"])
+        self.assertFalse(reconcile_dosing(self.config.pk))
+        self.assertEqual(auto_remove_unresolved_records(self.stage, self.pump), 0)
+        url = reverse("verify-pump-fault", args=[self.config.pk, self.timeout.pk])
+        client = APIClient()
+        user = self.stage.user
+        client.force_authenticate(user)
+
+        def verify(value=True):
+            return client.post(
+                url, {"maintenance_verified": value}, format="json"
+            ).status_code
+
+        self.assertEqual(verify(), 403)
+        user.is_staff = True
+        self.assertEqual(verify("true"), 400)
+        wrong = reverse("verify-pump-fault", args=[self.config.pk + 1, self.timeout.pk])
+        response = client.post(wrong, {"maintenance_verified": True}, format="json")
+        self.assertEqual(response.status_code, 409)
+        latest = StageBatchEventLog.objects.filter(pk=self.rows[-1].pk)
+        latest.update(parsed_payload={**self.data, "contactor": "ON"})
+        self.assertEqual(verify(), 409)
+        latest.update(parsed_payload=self.data)
+        self.heartbeat.return_value = "FAULT"
+        self.assertEqual(verify(), 409)
+        self.heartbeat.return_value = "ALIVE"
+        pending = "mqtt_pending:controller006:" + self.asset + ":OFF"
+        cache.set(pending, True)
+        self.assertEqual(verify(), 409)
+        cache.delete(pending)
+        self.assertEqual(verify(), 200)
+        self.assertEqual(verify(), 409)
+        self.timeout.refresh_from_db()
+        self.assertEqual(self.timeout.reason, "RECONCILED_OFF")
+        self.assertEqual(self.timeout.parsed_payload["ack"], ack)
+        audit = self.timeout.parsed_payload["reconciliation"]
+        self.assertEqual(audit["verified_by_id"], user.pk)
+        self.assertEqual(audit["source"], "MAINTENANCE_VERIFIED")

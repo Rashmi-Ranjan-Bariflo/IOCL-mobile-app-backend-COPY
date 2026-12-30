@@ -29,6 +29,13 @@ OUTPUTS = {
     )
 }
 PUMP_IDS = [asset for asset in OUTPUTS if asset.endswith("pump")]
+PUMP_CONTACTOR_FAULT = Q(
+    event="OFF_REJECTED",
+    parsed_payload__ack__accepted=False,
+    parsed_payload__ack__command="OFF",
+    parsed_payload__ack__reason="CONTACTOR_FAULT",
+    device_id__in=PUMP_IDS,
+)
 RECOVERABLE_COMMANDS = Q(event__in=("ON_ACK_TIMEOUT", "OFF_ACK_TIMEOUT")) | Q(
     event="ON_REJECTED",
     parsed_payload__ack__accepted=False,
@@ -124,8 +131,18 @@ def live_and_idle(asset, config_id, after):
         return False
 
 
-@transaction.atomic
 def reconcile_dosing(config_id):
+    return _reconcile_off(config_id, RECOVERABLE_COMMANDS)
+
+
+def reconcile_verified_fault(config_id, event_id, user):
+    if not user.is_active or not user.is_staff:
+        return False
+    return _reconcile_off(config_id, PUMP_CONTACTOR_FAULT & Q(pk=event_id), user.pk)
+
+
+@transaction.atomic
+def _reconcile_off(config_id, eligible, verified_by=None):
     events = StageBatchEventLog.objects
     config = (
         StageEquipmentConfig.objects.select_for_update(of=("self",))
@@ -151,7 +168,7 @@ def reconcile_dosing(config_id):
     records = list(
         logs.select_for_update()
         .filter(
-            RECOVERABLE_COMMANDS,
+            eligible,
             message_type="ACK",
             reason="RECONCILIATION_REQUIRED",
             controller_id__iexact=stage.controller_id,
@@ -196,6 +213,10 @@ def reconcile_dosing(config_id):
             "first_status_event_id": samples[0].pk,
             "source": "AUTO_TELEMETRY",
         }
+        if verified_by is not None:
+            record.parsed_payload["reconciliation"].update(
+                source="MAINTENANCE_VERIFIED", verified_by_id=verified_by,
+            )
         record.reason = "RECONCILED_OFF"
         record.save(update_fields=["reason", "parsed_payload"])
     return True

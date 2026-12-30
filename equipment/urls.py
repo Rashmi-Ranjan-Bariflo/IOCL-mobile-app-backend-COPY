@@ -1,6 +1,7 @@
 from django.urls import path
 from .views import (
     EquipmentStatusAPIView,
+    VerifyPumpFaultView,
     FlocculationDosingInletPumpEnableAPIView,
     FlocculationDosingInletPumpOnAPIView,
     FlocculationDosingInletPumpOffAPIView,
@@ -49,6 +50,11 @@ from .views import (
 )
 
 urlpatterns = [
+    path(
+        "pump/config/<int:config_id>/fault/<int:event_id>/verify/",
+        VerifyPumpFaultView.as_view(),
+        name="verify-pump-fault",
+    ),
     path("stage/<int:stage_id>/<int:equipment_id>/status/",EquipmentStatusAPIView.as_view(),),
     path("<int:equipment_id>/status/", EquipmentStatusAPIView.as_view(),),
     # ======================================================
