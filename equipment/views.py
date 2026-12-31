@@ -9111,6 +9111,16 @@ class EquipmentStatusAPIView(APIView):
             if "stage_id" in params and params["stage_id"] != str(stage_id):
                 return Response({"detail": "Conflicting stage IDs."}, status=400)
             params = {"stage_id": stage_id}
+        if "stage_id" not in params and 0 < equipment_id < 2**63:
+            from rest_framework.exceptions import ValidationError
+            from django.http import Http404
+            from water_quality.device_api import get_device, sensor_status
+
+            try:
+                stage, device = get_device(request.user, equipment_id)
+            except Http404:
+                raise ValidationError({"stage_id": ["This field is required."]})
+            return sensor_status(stage, device)
         serializer = EquipmentStageIdSerializer(data=params)
         serializer.is_valid(raise_exception=True)
         if not 0 < equipment_id < 2**63:
@@ -9126,6 +9136,11 @@ class EquipmentStatusAPIView(APIView):
             pk=equipment_id,
             is_active=True,
         )
+        if stage.controller_id == "Controller009" and equipment.equipment_type.name.lower() == "sensor":
+            from water_quality.device_api import get_device, sensor_status
+
+            stage, device = get_device(request.user, equipment_id, stage.pk)
+            return sensor_status(stage, device)
         config = (
             StageEquipmentConfig.objects.filter(
                 stage=stage, equipment=equipment, is_active=True
@@ -9184,6 +9199,17 @@ class EquipmentStatusAPIView(APIView):
             and equipment.code.casefold().endswith("_compressor")
         ):
             action = None
+        # Display fallback only. Command checks require explicit device feedback.
+        fault_active = payload.get("fault_active")
+        if (
+            fault_active is None
+            and valid
+            and stage.controller_status == "ONLINE"
+            and report.get("reported_state") == "IDLE"
+            and payload.get("reason") in (None, "", "NO_FAULT")
+        ):
+            fault_active = False
+
         unresolved = _unresolved_asset_commands(stage, equipment).exists()
         return Response(
             {
@@ -9202,7 +9228,7 @@ class EquipmentStatusAPIView(APIView):
                     "reconciliation_required": unresolved,
                     "button_source": source if action else None,
                     "state": report.get("reported_state"),
-                    "fault_active": payload.get("fault_active"),
+                    "fault_active": fault_active,
                     "reason": payload.get("reason"),
                     "received_at": report.get("received_at"),
                 },

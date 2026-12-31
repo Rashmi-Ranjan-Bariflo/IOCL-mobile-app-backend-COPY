@@ -77,6 +77,7 @@ CONTROLLER_HEARTBEAT_TIMEOUT_SECONDS = 30
 # ============================================================
 
 MQTT_SUBSCRIPTION_TOPICS = [
+    "aquapod/test/Controller009/data",
     WAST_WATER_ACK,
     WAST_WATER_STATUS,
     WAST_WATER_ALERT,

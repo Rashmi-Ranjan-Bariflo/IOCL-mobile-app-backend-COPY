@@ -94,6 +94,7 @@ class WaterQualityReadingSerializer(serializers.ModelSerializer):
             "id",
             "parameter",
             "sensor",
+            "equipment",
             "parameter_name",
             "parameter_code",
             "sensor_name",
@@ -138,18 +139,16 @@ class WaterQualityReadingSerializer(serializers.ModelSerializer):
 
         sensor = data.get("sensor", getattr(self.instance, "sensor", None))
 
-        # Sensor is mandatory for sensor-based readings
-        if source == "SENSOR" and sensor is None:
-
-            raise serializers.ValidationError(
-                {"sensor": ("Sensor is required when " "source is SENSOR.")}
-            )
-
-        # Sensor should not be provided for LAB or MANUAL readings
-        if source in ["LAB", "MANUAL"] and sensor is not None:
-
-            raise serializers.ValidationError(
-                {"sensor": ("Sensor should be empty for " "LAB or MANUAL readings.")}
-            )
-
+        equipment = data.get("equipment", getattr(self.instance, "equipment", None))
+        if equipment:
+            request = self.context.get("request")
+            if not request or not request.user.is_authenticated:
+                raise serializers.ValidationError("Authentication required.")
+            if not request.user.is_staff and equipment.user_id != request.user.pk:
+                raise serializers.ValidationError("Invalid equipment.")
+        if source == "SENSOR":
+            if (sensor is None) == (equipment is None):
+                raise serializers.ValidationError("Provide either sensor or equipment.")
+        elif sensor or equipment:
+            raise serializers.ValidationError("Lab and manual readings cannot have a device.")
         return data

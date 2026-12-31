@@ -1,3 +1,4 @@
+from .device_api import LiveReading, ReadingHistory
 from django.urls import path
 from .views import (
     WaterQualityParameterListCreateView,
@@ -8,6 +9,8 @@ from .views import (
 
 
 urlpatterns = [
+    path("<int:equipment_id>/live/", LiveReading.as_view()),
+    path("<int:equipment_id>/history/", ReadingHistory.as_view()),
     # ======================================================
     # WATER QUALITY PARAMETERS
     # ======================================================

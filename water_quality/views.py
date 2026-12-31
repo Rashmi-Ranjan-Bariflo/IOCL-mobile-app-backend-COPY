@@ -1,3 +1,4 @@
+from django.db.models import Q
 from rest_framework import status
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -205,14 +206,25 @@ class WaterQualityParameterDetailView(APIView):
 # ==========================================================
 
 
+def visible_readings(user):
+    rows = WaterQualityReading.objects.select_related("parameter", "sensor")
+    if user.is_staff:
+        return rows
+    if user.is_authenticated:
+        return rows.filter(Q(equipment=None) | Q(equipment__user=user))
+    return rows.filter(equipment=None)
+
+
 class WaterQualityReadingListCreateView(APIView):
 
     def get(self, request):
 
-        readings = WaterQualityReading.objects.select_related(
-            "parameter",
-            "sensor",
-        ).all()
+        readings = visible_readings(request.user)
+        equipment_id = request.query_params.get("equipment")
+        if equipment_id:
+            if not equipment_id.isdecimal() or len(equipment_id) > 18:
+                return Response({"detail": "Invalid equipment ID."}, status=400)
+            readings = readings.filter(equipment_id=equipment_id)
 
         # --------------------------------------------------
         # Filter by Parameter
@@ -267,7 +279,7 @@ class WaterQualityReadingListCreateView(APIView):
 
     def post(self, request):
 
-        serializer = WaterQualityReadingSerializer(data=request.data)
+        serializer = WaterQualityReadingSerializer(data=request.data, context={"request": request})
 
         if serializer.is_valid():
 
@@ -295,15 +307,13 @@ class WaterQualityReadingListCreateView(APIView):
 #              WATER QUALITY READING DETAIL
 # ==========================================================
 
+
 class WaterQualityReadingDetailView(APIView):
 
     def get_object(self, pk):
 
         try:
-            return WaterQualityReading.objects.select_related(
-                "parameter",
-                "sensor",
-            ).get(pk=pk)
+            return visible_readings(self.request.user).get(pk=pk)
 
         except WaterQualityReading.DoesNotExist:
             return None
@@ -346,7 +356,7 @@ class WaterQualityReadingDetailView(APIView):
                 status=status.HTTP_404_NOT_FOUND,
             )
 
-        serializer = WaterQualityReadingSerializer(reading, data=request.data)
+        serializer = WaterQualityReadingSerializer(reading, data=request.data, context={"request": request})
 
         if serializer.is_valid():
 
@@ -384,7 +394,7 @@ class WaterQualityReadingDetailView(APIView):
             )
 
         serializer = WaterQualityReadingSerializer(
-            reading, data=request.data, partial=True
+            reading, data=request.data, context={"request": request}, partial=True
         )
 
         if serializer.is_valid():

@@ -453,6 +453,13 @@ class MQTTService:
                         .first()
                     )
 
+                if is_asset_ack and controller_id == "Controller009" and not ack_equipment_id:
+                    from water_quality.telemetry import sensor_equipment
+
+                    ack_equipment_id = sensor_equipment(stage).filter(
+                        code=asset_id,
+                    ).values_list("pk", flat=True).first()
+
                 event_log = StageBatchEventLog.objects.create(
                     stage_batch=batch,
                     stage=stage,
@@ -3957,6 +3964,18 @@ class MQTTService:
             message_type = "completion_ack"
         else:
             message_type = topic_parts[3].lower()
+
+        if controller_id == "Controller009" and message_type in {"data", "alert", "status"}:
+            from water_quality.telemetry import handle_sensor_message
+
+            if getattr(message, "retain", False):
+                return
+            try:
+                if handle_sensor_message(message_type, payload, received_at):
+                    return
+            except Exception:
+                logger.exception("Failed to process sensor message on %s", topic)
+                return
 
         suppress_status_output = is_print_suppressed_topic(topic)
 

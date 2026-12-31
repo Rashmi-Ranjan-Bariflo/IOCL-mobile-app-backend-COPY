@@ -1,3 +1,4 @@
+from water_quality.device_api import SensorCommand
 from django.urls import path
 from .views import (
     EquipmentStatusAPIView,
@@ -50,6 +51,8 @@ from .views import (
 )
 
 urlpatterns = [
+    path("sensor/<int:equipment_id>/on/", SensorCommand.as_view(command="ON")),
+    path("sensor/<int:equipment_id>/off/", SensorCommand.as_view(command="OFF")),
     path(
         "pump/config/<int:config_id>/fault/<int:event_id>/verify/",
         VerifyPumpFaultView.as_view(),
