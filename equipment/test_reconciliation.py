@@ -248,6 +248,22 @@ class ReconciliationTests(TestCase):
         self.assertEqual(self.timeout.reason, "RECONCILED_OFF")
         self.assertEqual(self.timeout.parsed_payload["ack"], ack)
 
+    def test_inlet_pump_rejections_require_stable_off(self):
+        for command, reason in (("ON", "PUMP002_BUSY"), ("OFF", "PUMP_ALREADY_OFF")):
+            with self.subTest(reason=reason):
+                ack = {"accepted": False, "command": command, "reason": reason}
+                self.timeout.event = f"{command}_REJECTED"
+                self.timeout.reason = "RECONCILIATION_REQUIRED"
+                self.timeout.parsed_payload["ack"] = ack
+                self.timeout.save(update_fields=["event", "reason", "parsed_payload"])
+                fault = self.status(3, fault_active=True)
+                self.assertFalse(reconcile_dosing(self.config.pk))
+                fault.delete()
+                self.assertTrue(reconcile_dosing(self.config.pk))
+                self.timeout.refresh_from_db()
+                self.assertEqual(self.timeout.reason, "RECONCILED_OFF")
+                self.assertEqual(self.timeout.parsed_payload["ack"], ack)
+
     def test_other_rejections_stay_blocked(self):
         self.timeout.event = "ON_REJECTED"
         self.timeout.parsed_payload["ack"] = {

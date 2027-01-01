@@ -40,13 +40,13 @@ RECOVERABLE_COMMANDS = Q(event__in=("ON_ACK_TIMEOUT", "OFF_ACK_TIMEOUT")) | Q(
     event="ON_REJECTED",
     parsed_payload__ack__accepted=False,
     parsed_payload__ack__command="ON",
-    parsed_payload__ack__reason__in=("PUMP_BUSY", "ASSET_DISABLED"),
+    parsed_payload__ack__reason__in=("PUMP_BUSY", "PUMP002_BUSY", "ASSET_DISABLED"),
     device_id__in=PUMP_IDS,
 ) | Q(
     event="OFF_REJECTED",
     parsed_payload__ack__accepted=False,
     parsed_payload__ack__command="OFF",
-    parsed_payload__ack__reason="ASSET_DISABLED",
+    parsed_payload__ack__reason__in=("ASSET_DISABLED", "PUMP_ALREADY_OFF"),
     device_id__in=PUMP_IDS,
 )
 

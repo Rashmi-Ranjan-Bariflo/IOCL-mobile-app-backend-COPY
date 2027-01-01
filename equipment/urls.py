@@ -53,11 +53,7 @@ from .views import (
 urlpatterns = [
     path("sensor/<int:equipment_id>/on/", SensorCommand.as_view(command="ON")),
     path("sensor/<int:equipment_id>/off/", SensorCommand.as_view(command="OFF")),
-    path(
-        "pump/config/<int:config_id>/fault/<int:event_id>/verify/",
-        VerifyPumpFaultView.as_view(),
-        name="verify-pump-fault",
-    ),
+    path("pump/config/<int:config_id>/fault/<int:event_id>/verify/",VerifyPumpFaultView.as_view(),),
     path("stage/<int:stage_id>/<int:equipment_id>/status/",EquipmentStatusAPIView.as_view(),),
     path("<int:equipment_id>/status/", EquipmentStatusAPIView.as_view(),),
     # ======================================================
@@ -74,8 +70,8 @@ urlpatterns = [
     path("valve/<int:equipment_id>/on/", ValveOnView.as_view(),),
     path("valve/<int:equipment_id>/off/", ValveOffView.as_view(),),
 
-    path("valve/<int:equipment_id>/enable/", ValveEnableView.as_view(), name="valve-enable",),
-    path("valve/<int:equipment_id>/disable/", ValveDisableView.as_view(), name="valve-disable",),
+    path("valve/<int:equipment_id>/enable/", ValveEnableView.as_view(),),
+    path("valve/<int:equipment_id>/disable/", ValveDisableView.as_view(),),
     # Motor
     path("pump/<int:equipment_id>/on/", MotorOnView.as_view(),),
     path("pump/<int:equipment_id>/off/", MotorOffView.as_view(),),
