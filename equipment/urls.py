@@ -52,8 +52,7 @@ from .views import (
 
 urlpatterns = [
     path("sensor/<int:equipment_id>/on/", SensorCommand.as_view(command="ON")),
-    path("sensor/<int:equipment_id>/off/", SensorCommand.as_view(command="OFF")),
-    path("pump/config/<int:config_id>/fault/<int:event_id>/verify/",VerifyPumpFaultView.as_view(),),
+    path("pump/config/<int:config_id>/fault/<int:event_id>/verify/",VerifyPumpFaultView.as_view(), name="verify-pump-fault"),
     path("stage/<int:stage_id>/<int:equipment_id>/status/",EquipmentStatusAPIView.as_view(),),
     path("<int:equipment_id>/status/", EquipmentStatusAPIView.as_view(),),
     # ======================================================
@@ -144,4 +143,30 @@ urlpatterns = [
     path("coagulation-dosing/stepper/<int:equipment_id>/on/", FlocculationDosingStepperOnAPIView.as_view(controller_id="Controller007"), name="coagulation-dosing-stepper-on"),
     path("coagulation-dosing/stepper/<int:equipment_id>/off/", FlocculationDosingStepperOffAPIView.as_view(controller_id="Controller007"), name="coagulation-dosing-stepper-off"),
     path("coagulation-dosing/stepper/<int:equipment_id>/disable/", FlocculationDosingStepperDisableAPIView.as_view(controller_id="Controller007"), name="coagulation-dosing-stepper-disable"),
+
+    # Controller009 sensing stage
+
+    # Waste Water Inlet Pump
+    path("sensing/waste-water-inlet-pump/<int:equipment_id>/enable/", SensorCommand.as_view(asset="waste-water-inlet-pump", command="ENABLE"), name="sensing-waste-water-inlet-pump-enable"),
+    path("sensing/waste-water-inlet-pump/<int:equipment_id>/on/", SensorCommand.as_view(asset="waste-water-inlet-pump", command="ON"), name="sensing-waste-water-inlet-pump-on"),
+    path("sensing/waste-water-inlet-pump/<int:equipment_id>/disable/", SensorCommand.as_view(asset="waste-water-inlet-pump", command="DISABLE"), name="sensing-waste-water-inlet-pump-disable"),
+
+    # Outlet Pump
+    path("sensing/outlet-pump/<int:equipment_id>/enable/", SensorCommand.as_view(asset="outlet-pump", command="ENABLE"), name="sensing-outlet-pump-enable"),
+    path("sensing/outlet-pump/<int:equipment_id>/on/", SensorCommand.as_view(asset="outlet-pump", command="ON"), name="sensing-outlet-pump-on"),
+    path("sensing/outlet-pump/<int:equipment_id>/disable/", SensorCommand.as_view(asset="outlet-pump", command="DISABLE"), name="sensing-outlet-pump-disable"),
+
+    # Treated Water Inlet Pump
+    path("sensing/treated-water-inlet-pump/<int:equipment_id>/enable/", SensorCommand.as_view(asset="treated-water-inlet-pump", command="ENABLE"), name="sensing-treated-water-inlet-pump-enable"),
+    path("sensing/treated-water-inlet-pump/<int:equipment_id>/on/", SensorCommand.as_view(asset="treated-water-inlet-pump", command="ON"), name="sensing-treated-water-inlet-pump-on"),
+    path("sensing/treated-water-inlet-pump/<int:equipment_id>/disable/", SensorCommand.as_view(asset="treated-water-inlet-pump", command="DISABLE"), name="sensing-treated-water-inlet-pump-disable"),
+
+    # Level Sensor
+    path("sensing/level-sensor/<int:equipment_id>/enable/", SensorCommand.as_view(asset="level-sensor", command="ENABLE"), name="sensing-level-sensor-enable"),
+    path("sensing/level-sensor/<int:equipment_id>/disable/", SensorCommand.as_view(asset="level-sensor", command="DISABLE"), name="sensing-level-sensor-disable"),
+
+    # Water Quality Sensor
+    path("sensing/water-quality-sensor/<int:equipment_id>/enable/", SensorCommand.as_view(asset="water-quality-sensor", command="ENABLE"), name="sensing-water-quality-sensor-enable"),
+    path("sensing/water-quality-sensor/<int:equipment_id>/on/", SensorCommand.as_view(asset="water-quality-sensor", command="ON"), name="sensing-water-quality-sensor-on"),
+    path("sensing/water-quality-sensor/<int:equipment_id>/disable/", SensorCommand.as_view(asset="water-quality-sensor", command="DISABLE"), name="sensing-water-quality-sensor-disable"),
 ]

@@ -1491,6 +1491,20 @@ def _record_ack_response_timing(
                 or (received - command_sent_at).total_seconds() > 5
             ):
                 return result
+            # Link the accepted command even if timing history cannot be recorded.
+            if controller_id == "Controller009" and command == "ON":
+                from water_quality.models import WaterQualityCycle
+
+                cycle = WaterQualityCycle.objects.filter(
+                    stage_id=config.stage_id,
+                    equipment_id=config.equipment_id,
+                    started_at__lte=received,
+                    status="RUNNING",
+                ).first()
+                if cycle:
+                    cycle.request_id = request_id
+                    cycle.save(update_fields=["request_id"])
+                    result["cycle_id"] = cycle.pk
             history = StageBatchEventLog.objects.filter(
                 stage_id=config.stage_id,
                 equipment_id=config.equipment_id,
@@ -3854,7 +3868,7 @@ class _BasePumpStyleOnView(APIView):
         )
         return enable_ack, None
 
-    def post(self, request, equipment_id):
+    def post(self, request, equipment_id, *, assigned_stage_id=None):
 
         import uuid
 
@@ -3888,7 +3902,13 @@ class _BasePumpStyleOnView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        serializer = self.serializer_class(data=request.data)
+        serializer = self.serializer_class(
+            data=(
+                request.data
+                if assigned_stage_id is None
+                else {"stage_id": assigned_stage_id}
+            )
+        )
 
         serializer.is_valid(raise_exception=True)
 
@@ -4982,6 +5002,11 @@ class _BasePumpStyleOffView(APIView):
             TreatmentStage,
             id=stage_id,
         )
+
+        if (stage.controller_id or "").casefold() == "controller009":
+            return Response(
+                {"detail": "OFF is unavailable for Controller009."}, status=404
+            )
 
         asset_id = str(equipment.code or "").strip()
 
@@ -6171,7 +6196,7 @@ class _BaseSingleCommandAckView(APIView):
 
         return None
 
-    def post(self, request, equipment_id):
+    def post(self, request, equipment_id, *, assigned_stage_id=None):
         from django.core.cache import cache
 
         command = str(self.command or "").strip().upper()
@@ -6194,7 +6219,13 @@ class _BaseSingleCommandAckView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        serializer = EquipmentOnOffSerializer(data=request.data)
+        serializer = EquipmentOnOffSerializer(
+            data=(
+                request.data
+                if assigned_stage_id is None
+                else {"stage_id": assigned_stage_id}
+            )
+        )
         serializer.is_valid(raise_exception=True)
         stage_id = serializer.validated_data.get("stage_id")
 
@@ -6369,9 +6400,15 @@ class _BaseSingleCommandAckView(APIView):
                     )
             else:
                 if is_enable:
-                    if (
-                        enabled_flag_cached or reported_enabled is True
-                    ) and reported_enabled is not False:
+                    # Controller009 ON reads this same timestamp-ordered ACK/telemetry
+                    # state. The hour-long ENABLE cache can outlive a later disable.
+                    if controller_code == "controller009":
+                        already_enabled = config.enabled is True
+                    else:
+                        already_enabled = (
+                            enabled_flag_cached or reported_enabled is True
+                        ) and reported_enabled is not False
+                    if already_enabled:
                         return Response(
                             {
                                 "success": False,
@@ -8951,18 +8988,22 @@ class _FlocculationDosingMixin:
         return super().post(request, equipment_id)
 
     def _submit_disable(self, payload):
-        topic = topics.ASSET_CONTROL.format(self.controller_id)
-        try:
-            listeners = publish_mqtt_command(
-                topic=topic, payload=json.dumps(payload), qos=1
-            )
-        except RedisError:
-            listeners = 0
-        if not listeners:
-            return Response({"detail": "MQTT worker unavailable."}, status=503)
-        return Response(
-            {"status": "submitted", "topic": topic, "payload": payload}, status=202
+        return _submit_disable(self.controller_id, payload)
+
+
+def _submit_disable(controller_id, payload):
+    topic = topics.ASSET_CONTROL.format(controller_id)
+    try:
+        listeners = publish_mqtt_command(
+            topic=topic, payload=json.dumps(payload), qos=1
         )
+    except RedisError:
+        listeners = 0
+    if not listeners:
+        return Response({"detail": "MQTT worker unavailable."}, status=503)
+    return Response(
+        {"status": "submitted", "topic": topic, "payload": payload}, status=202
+    )
 
 
 class _FlocculationEnableView(_FlocculationDosingMixin, _BaseSingleCommandAckView):
@@ -9136,18 +9177,26 @@ class EquipmentStatusAPIView(APIView):
             pk=equipment_id,
             is_active=True,
         )
-        if stage.controller_id == "Controller009" and equipment.equipment_type.name.lower() == "sensor":
+        if (
+            stage.controller_id == "Controller009"
+            and equipment.equipment_type.name.lower()
+            in {"sensor", "water quality sensor"}
+            and equipment.code.casefold() != "controller009_level_sensor1"
+        ):
             from water_quality.device_api import get_device, sensor_status
 
             stage, device = get_device(request.user, equipment_id, stage.pk)
             return sensor_status(stage, device)
-        config = (
-            StageEquipmentConfig.objects.filter(
-                stage=stage, equipment=equipment, is_active=True
-            )
-            .only("enabled", "enabled_at", "enabled_source", "current_state")
-            .first()
-        )
+        stored_config = stage.equipment_configurations.filter(
+            equipment=equipment
+        ).first()
+        config = stored_config if stored_config and stored_config.is_active else None
+        sensing_state = {}
+        if stage.controller_id == "Controller009":
+            sensing_state = {
+                "configuration_status": stored_config.status if stored_config else None,
+                "current_state": stored_config.current_state if stored_config else None,
+            }
         try:
             report = (
                 _get_fresh_reported_state(stage.controller_id, equipment.code, 15) or {}
@@ -9199,7 +9248,7 @@ class EquipmentStatusAPIView(APIView):
             and equipment.code.casefold().endswith("_compressor")
         ):
             action = None
-        # Display fallback only. Command checks require explicit device feedback.
+
         fault_active = payload.get("fault_active")
         if (
             fault_active is None
@@ -9219,12 +9268,17 @@ class EquipmentStatusAPIView(APIView):
                     "stage_id": stage.id,
                     "controller_id": stage.controller_id,
                     "controller_status": stage.controller_status,
+                    **sensing_state,
                     "asset_id": equipment.code,
                     "enabled": enabled,
                     "enabled_at": enabled_at.isoformat() if enabled_at else None,
                     "enabled_source": source,
                     "button_action": action,
-                    "operation_action": "OFF" if running else None,
+                    "operation_action": (
+                        "OFF"
+                        if running and stage.controller_id != "Controller009"
+                        else None
+                    ),
                     "reconciliation_required": unresolved,
                     "button_source": source if action else None,
                     "state": report.get("reported_state"),
@@ -9235,3 +9289,40 @@ class EquipmentStatusAPIView(APIView):
             },
             headers={"Cache-Control": "no-store"},
         )
+
+
+class _SensingOnView(_BasePumpStyleOnView):
+    skipped_enable_status = "NOT_REQUESTED"
+
+    def _should_skip_enable(self, controller_id, asset_id):
+        return True
+
+
+def sensing_command_response(request, stage, device, asset, command):
+    # Use the same ACK validation, timing and physical feedback as dosing.
+    if command == "DISABLE":
+        return _submit_disable(
+            stage.controller_id, {"asset_id": device.code, "command": command}
+        )
+
+    title = asset.replace("-", " ").title()
+    keyword = "pump" if asset.endswith("-pump") else "sensor"
+    if command == "ENABLE":
+        handler = _BaseSingleCommandAckView(
+            command=command,
+            track_execution_on_enable=False,
+            asset_title=title,
+            allowed_type_keyword=keyword,
+            invalid_type_detail=f"Expected {title} equipment.",
+        )
+    elif command == "ON":
+        handler = _SensingOnView(
+            asset_title=title,
+            asset_lower=title.lower(),
+            asset_upper=asset.upper().replace("-", "_"),
+            allowed_type_keywords=(keyword,),
+            invalid_type_detail=f"Expected {title} equipment.",
+        )
+    else:
+        return Response({"detail": "Unsupported sensing command."}, status=400)
+    return handler.post(request, device.pk, assigned_stage_id=stage.pk)

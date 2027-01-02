@@ -95,6 +95,7 @@ class WaterQualityReadingSerializer(serializers.ModelSerializer):
             "parameter",
             "sensor",
             "equipment",
+            "cycle_id",
             "parameter_name",
             "parameter_code",
             "sensor_name",
